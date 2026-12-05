@@ -59,25 +59,39 @@ int acr_gen1_rank_parse_line(const char *line, acr_gen1_rank_result *out) {
     return 1;
 }
 
-static int find_index(const acr_gen1_rank_cache *c, const char *x, const char *y) {
-    const char *lo = code_cmp(x, y) <= 0 ? x : y, *hi = lo == x ? y : x;
-    for (int i = 0; i < c->count; ++i)
-        if (!code_cmp(c->r[i].a, lo) && !code_cmp(c->r[i].b, hi)) return i;
-    return -1;
+/* The cache is maintained in canonical pair order by rank_add; pruning and
+ * forgetting only remove entries, so they preserve this invariant. */
+static int pair_cmp(const acr_gen1_rank_result *r, const char *lo, const char *hi) {
+    const int a = code_cmp(r->a, lo);
+    return a ? a : code_cmp(r->b, hi);
+}
+
+static int lower_bound(const acr_gen1_rank_cache *c, const char *lo, const char *hi) {
+    int first = 0, end = c->count;
+    while (first < end) {
+        const int mid = first + (end - first) / 2;
+        if (pair_cmp(&c->r[mid], lo, hi) < 0) first = mid + 1;
+        else end = mid;
+    }
+    return first;
 }
 
 const acr_gen1_rank_result *acr_gen1_rank_find(const acr_gen1_rank_cache *c, const char *x, const char *y) {
-    const int i = find_index(c, x, y);
-    return i < 0 ? NULL : &c->r[i];
+    const char *lo = code_cmp(x, y) <= 0 ? x : y, *hi = lo == x ? y : x;
+    const int i = lower_bound(c, lo, hi);
+    return i < c->count && !pair_cmp(&c->r[i], lo, hi) ? &c->r[i] : NULL;
 }
 
 int acr_gen1_rank_add(acr_gen1_rank_cache *c, const acr_gen1_rank_result *in) {
     acr_gen1_rank_result r = *in;
     order(&r);
-    const int i = find_index(c, r.a, r.b);
-    if (i >= 0) { c->r[i] = r; return 1; }
+    const int i = lower_bound(c, r.a, r.b);
+    if (i < c->count && !pair_cmp(&c->r[i], r.a, r.b)) { c->r[i] = r; return 1; }
     if (c->count >= ACR_GEN1_RANK_RESULTS) return 0;
-    c->r[c->count++] = r;
+    if (i < c->count)
+        memmove(&c->r[i + 1], &c->r[i], (size_t)(c->count - i) * sizeof c->r[0]);
+    c->r[i] = r;
+    ++c->count;
     return 1;
 }
 
@@ -189,7 +203,7 @@ int acr_gen1_rank_missing(const acr_gen1_rank_cache *c, const char (*codes)[ACR_
     int out = 0;
     for (int i = 0; i < n; ++i)
         for (int j = i + 1; j < n; ++j) {
-            if (!code_cmp(codes[i], codes[j]) || find_index(c, codes[i], codes[j]) >= 0) continue;
+            if (!code_cmp(codes[i], codes[j]) || acr_gen1_rank_find(c, codes[i], codes[j]) != NULL) continue;
             if (out >= max) return out;
             const int lo = code_cmp(codes[i], codes[j]) < 0 ? i : j, hi = lo == i ? j : i;
             code_copy(pairs[out][0], codes[lo]);

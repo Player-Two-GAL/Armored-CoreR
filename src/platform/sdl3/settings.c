@@ -22,7 +22,7 @@
 #define SETTINGS_STANDARD { .fullscreen = 0, .window = 1, .hud_wide = 0, .smooth_anim = 1, \
     .fx_volume = 7, .menu_volume = 7, .music_volume = 7, .ai_utility = 0, .ai_style = 0, \
     .gen2_test = 0, .world_mirror = 1, .hud_color = HUD_LOOK_GREEN, \
-    .lock_sight = HUD_LOOK_SIGHT_SMALL, .autosave = 1 }
+    .lock_sight = HUD_LOOK_SIGHT_SMALL, .msaa = 2, .autosave = 1 }
 game_settings g_settings = SETTINGS_STANDARD;
 
 static const int k_sizes[SETTINGS_WINDOW_SIZES][2] = {
@@ -34,6 +34,13 @@ void settings_window_size(int index, int *w, int *h) {
     *w = k_sizes[index][0];
     *h = k_sizes[index][1];
 }
+
+static int g_effective_msaa = -1;
+int settings_msaa_samples(int index) {
+    static const int samples[SETTINGS_MSAA_MODES] = { 0, 2, 4, 8 };
+    return samples[index >= 0 && index < SETTINGS_MSAA_MODES ? index : 2];
+}
+void settings_set_effective_msaa(int samples) { g_effective_msaa = samples; }
 
 void settings_defaults(void) {
     const game_settings d = SETTINGS_STANDARD;
@@ -75,6 +82,7 @@ void settings_load(void) {
     s->world_mirror = settings_value(t, "maps_as_on_disc", s->world_mirror, 0, 1);
     s->hud_color = settings_value(t, "hud_color", s->hud_color, 0, HUD_LOOK_COLORS - 1);
     s->lock_sight = settings_value(t, "lock_sight", s->lock_sight, 0, HUD_LOOK_SIGHTS - 1);
+    s->msaa = settings_value(t, "antialiasing", s->msaa, 0, SETTINGS_MSAA_MODES - 1);
     s->autosave = settings_value(t, "auto_save", s->autosave, 0, 1);
 #if !ACR_GEN2
     s->gen2_test = 0;   /* release gate: Gen 2 test AC hidden */
@@ -100,16 +108,17 @@ int settings_save(void) {
         "maps_as_on_disc  = %d   # 1 maps as on the discs (standard), 0 the old mirrored maps (before 2026-11-29)\n"
         "hud_color        = %d   # fight HUD colour in place of green: 0 green, 1 cyan, 2 blue, 3 purple, 4 pink, 5 white\n"
         "lock_sight       = %d   # FCS lock sight: 0 small (the game's), 1 medium, 2 large (thicker inward, same lock area)\n"
+        "antialiasing     = %d   # 0 off, 1 2x, 2 4x, 3 8x (restart)\n"
         "auto_save        = %d   # 1 the game saves by itself, 0 only DATA > SAVE writes the save\n",
         g_settings.fullscreen, g_settings.window, w, h, g_settings.hud_wide, g_settings.smooth_anim,
         g_settings.fx_volume, g_settings.menu_volume, g_settings.music_volume, g_settings.gen2_test,
-        g_settings.world_mirror, g_settings.hud_color, g_settings.lock_sight, g_settings.autosave);
+        g_settings.world_mirror, g_settings.hud_color, g_settings.lock_sight, g_settings.msaa, g_settings.autosave);
     return n > 0 && n < (int)sizeof text && SDL_SaveFile(path, text, (size_t)n);
 }
 
 /* ---- the page ---- */
 
-enum { V_FULLSCREEN, V_WINDOW, V_HUD, V_HUD_COLOR, V_SIGHT, V_ANIM, V_MIRROR, V_COUNT };
+enum { V_FULLSCREEN, V_WINDOW, V_HUD, V_HUD_COLOR, V_SIGHT, V_ANIM, V_MIRROR, V_MSAA, V_COUNT };
 enum { A_FIGHT, A_MENU, A_MUSIC, A_COUNT };
 #ifndef ACR_GEN2
 #define ACR_GEN2 0
@@ -146,6 +155,7 @@ static void change(settings_ui *ui, int dir) {
         case V_SIGHT: s->lock_sight = (s->lock_sight + dir + HUD_LOOK_SIGHTS) % HUD_LOOK_SIGHTS; break;
         case V_ANIM: s->smooth_anim = !s->smooth_anim; break;
         case V_MIRROR: s->world_mirror = !s->world_mirror; break;
+        case V_MSAA: s->msaa = (s->msaa + dir + SETTINGS_MSAA_MODES) % SETTINGS_MSAA_MODES; break;
         default: return;
         }
     } else if (ui->page == SETTINGS_PAGE_AI) {
@@ -179,6 +189,7 @@ int settings_input(settings_ui *ui, garage_action a) {
             g_settings.hud_wide = d.hud_wide; g_settings.smooth_anim = d.smooth_anim;
             g_settings.world_mirror = d.world_mirror;
             g_settings.hud_color = d.hud_color; g_settings.lock_sight = d.lock_sight;
+            g_settings.msaa = d.msaa;
         } else {
             g_settings.fx_volume = d.fx_volume; g_settings.menu_volume = d.menu_volume; g_settings.music_volume = d.music_volume;
         }
@@ -227,7 +238,7 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
     ui_back(hud_w);
     ui_header(hud_w, "SYSTEM", ui->page == SETTINGS_PAGE_AI ? "TEST OPPONENT" : ui->page ? "SOUND" : "DISPLAY", NULL);
     ui_panel(lx, 40, w, 50 + n * 22.0f);
-    static const char *const k_video[V_COUNT] = { "DISPLAY", "WINDOW SIZE", "FIGHT HUD", "HUD COLOR", "LOCK SIGHT", "ANIMATION", "MAP SIDE" };
+    static const char *const k_video[V_COUNT] = { "DISPLAY", "WINDOW SIZE", "FIGHT HUD", "HUD COLOR", "LOCK SIGHT", "ANIMATION", "MAP SIDE", "ANTI-ALIASING" };
     static const char *const k_audio[A_COUNT] = { "FIGHT SOUNDS", "MENU SOUNDS", "MUSIC" };
     static const char *const k_ai[I_ALL] = { "TEST OPPONENT" };
     char line[64];
@@ -264,6 +275,12 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
         case V_HUD_COLOR: SDL_snprintf(line, sizeof line, "< %s >", hud_look_color_name(g_settings.hud_color)); break;
         case V_SIGHT: SDL_snprintf(line, sizeof line, "< %s >", hud_look_sight_name(g_settings.lock_sight)); break;
         case V_MIRROR: value = g_settings.world_mirror ? "< AS ON DISC >" : "< OLD MIRROR >"; break;
+        case V_MSAA: {
+            const int samples = settings_msaa_samples(g_settings.msaa);
+            if (samples) SDL_snprintf(line, sizeof line, "< %dX MSAA >", samples);
+            else value = "< OFF >";
+            break;
+        }
         default: value = g_settings.smooth_anim ? "< SMOOTH >" : "< STEPPED >"; break;
         }
         acr_hud_text(lx + 220, y, value, sel ? 0xff : 0xe4, sel ? 0xec : 0xe0, sel ? 0xc8 : 0xd4);
@@ -281,6 +298,17 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
         acr_hud_text(lx + 16, fy, "LOCK SIGHT: THICKER INWARD. THE LOCK AREA IS THE SAME.", DIM);
     else if (ui->page == 0 && ui->cur == V_MIRROR)
         acr_hud_text(lx + 16, fy, "MAP SIDE: FROM THE NEXT FIGHT OR STAGE LOADED.", DIM);
+    else if (ui->page == 0 && ui->cur == V_MSAA) {
+        const int samples = settings_msaa_samples(g_settings.msaa);
+        const char *state = g_effective_msaa < 0 ? "ACTIVE UNKNOWN" :
+            g_effective_msaa == samples ? "ACTIVE" : "RESTART TO APPLY; DRIVER MAY FALL BACK";
+        SDL_snprintf(line, sizeof line, "%s", state);
+        acr_hud_text(lx + 16, fy, line, DIM);
+        if (g_effective_msaa >= 0) {
+            SDL_snprintf(line, sizeof line, "CURRENT SAMPLES: %d", g_effective_msaa);
+            acr_hud_text(lx + 16, fy + 12, line, DIM);
+        }
+    }
     else if (ui->page == 0 && g_settings.fullscreen)
         acr_hud_text(lx + 16, fy, "WINDOW SIZE APPLIES WHEN IN A WINDOW.", DIM);
 }

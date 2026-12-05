@@ -35,12 +35,12 @@ void settings_window_size(int index, int *w, int *h) {
     *h = k_sizes[index][1];
 }
 
-static int g_effective_msaa = -1;
+static int g_effective_msaa = -1, g_startup_msaa = -1;
 int settings_msaa_samples(int index) {
     static const int samples[SETTINGS_MSAA_MODES] = { 0, 2, 4, 8 };
     return samples[index >= 0 && index < SETTINGS_MSAA_MODES ? index : 2];
 }
-void settings_set_effective_msaa(int samples) { g_effective_msaa = samples; }
+void settings_set_effective_msaa(int requested, int samples) { g_startup_msaa = requested; g_effective_msaa = samples; }
 
 void settings_defaults(void) {
     const game_settings d = SETTINGS_STANDARD;
@@ -301,7 +301,7 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
     else if (ui->page == 0 && ui->cur == V_MSAA) {
         const int samples = settings_msaa_samples(g_settings.msaa);
         const char *state = g_effective_msaa < 0 ? "ACTIVE UNKNOWN" :
-            g_effective_msaa == samples ? "ACTIVE" : "RESTART TO APPLY; DRIVER MAY FALL BACK";
+            g_effective_msaa == samples ? "ACTIVE" : samples != g_startup_msaa ? "RESTART TO APPLY" : "DRIVER FALLBACK ACTIVE";
         SDL_snprintf(line, sizeof line, "%s", state);
         acr_hud_text(lx + 16, fy, line, DIM);
         if (g_effective_msaa >= 0) {

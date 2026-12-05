@@ -2589,6 +2589,36 @@ static net_link *net_open(const char *dir, const char *join, int online, int sta
     return net_link_open(&ns, err, err_size);
 }
 
+/* Disc-free developer capture of the real settings page. No import,
+ * saves, updater, or network initialization; only up/down navigation. */
+static int settings_shot(SDL_Window *window, const char *path) {
+    int pw = 0, ph = 0;
+    if (!SDL_GetWindowSizeInPixels(window, &pw, &ph) || pw < 1 || ph < 1 || pw > 8192 || ph > 8192)
+        return 1;
+    settings_ui ui;
+    settings_open(&ui, 0);
+    for (int i = 0; i < 32; ++i) {
+        const garage_action a = script_action();
+        if (a != GA_UP && a != GA_DOWN) break;
+        settings_input(&ui, a);
+    }
+    acr_render_begin(pw, ph, 18, 22, 28);
+    settings_draw(&ui, acr_render_hud(0, 0, pw, ph), 0);
+    SDL_Surface *img = SDL_CreateSurface(pw, ph, SDL_PIXELFORMAT_RGBA32);
+    uint8_t *buf = img ? malloc((size_t)pw * (size_t)ph * 4) : NULL;
+    int ok = 0;
+    if (buf) {
+        acr_render_read(pw, ph, buf);
+        for (int y = 0; y < ph; ++y)
+            memcpy((uint8_t *)img->pixels + (size_t)y * (size_t)img->pitch,
+                   buf + (size_t)(ph - 1 - y) * (size_t)pw * 4, (size_t)pw * 4);
+        ok = SDL_SaveBMP(img, path);
+    }
+    free(buf);
+    if (img) SDL_DestroySurface(img);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     void *block = malloc(ACR_POOLS_TOTAL_BYTES);
     acr_pools pools;
@@ -2618,7 +2648,8 @@ int main(int argc, char **argv) {
 #endif
     const char *dir = default_dir;
     int parts[SLOT_COUNT];
-    parse_args(argc, argv, &dir, parts);
+    const char *settings_shot_path = argc == 3 && !strcmp(argv[1], "--settings-shot") ? argv[2] : NULL;
+    if (!settings_shot_path) parse_args(argc, argv, &dir, parts);
 
     /* OpenGL 2.1 at the screen's own resolution, configurable anti-aliasing
      * when the driver offers it (GLES: OpenGL ES 3.0, else 2.0). */
@@ -2691,6 +2722,14 @@ int main(int argc, char **argv) {
     settings_set_effective_msaa(requested_msaa, actual_msaa);
     SDL_Log("graphics: MSAA requested=%d actual=%d", requested_msaa, actual_msaa);
     SDL_GL_SetSwapInterval(1);
+    if (settings_shot_path) {
+        const int result = settings_shot(window, settings_shot_path);
+        SDL_GL_DestroyContext(gl);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        free(block);
+        return result;
+    }
     if (g_settings.fullscreen && !window_env && !g_ranker && !g_rank) SDL_SetWindowFullscreen(window, true);
     acr_light_default(&g_light);
     SDL_Gamepad *pad = open_first_gamepad();

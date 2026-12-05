@@ -45,7 +45,7 @@ void settings_load(void);
 int  settings_save(void);
 void settings_window_size(int index, int *w, int *h);
 int settings_msaa_samples(int index);
-void settings_set_effective_msaa(int samples);
+void settings_set_effective_msaa(int requested, int samples);
 
 typedef struct settings_ui {
     int page;          /* 0 VIDEO, 1 AUDIO, 2 TEST OPPONENT (Gen 2 builds) */

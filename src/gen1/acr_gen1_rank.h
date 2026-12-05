@@ -40,6 +40,8 @@ typedef struct acr_gen1_rank_result {
 typedef struct acr_gen1_rank_cache {
     acr_gen1_rank_key key;
     int count;
+    /* Canonically sorted by (a,b), case-insensitive. Use rank_add, prune,
+     * forget and cache_read rather than mutating entries directly. */
     acr_gen1_rank_result r[ACR_GEN1_RANK_RESULTS];
 } acr_gen1_rank_cache;
 
@@ -50,7 +52,8 @@ int acr_gen1_rank_parse_line(const char *line, acr_gen1_rank_result *out);
 /* Adds a fight (replacing the same pair's). 0: the file is full. */
 int acr_gen1_rank_add(acr_gen1_rank_cache *c, const acr_gen1_rank_result *r);
 
-/* The result of x against y (either order), or NULL. */
+/* The result of x against y (either order), or NULL. Borrowed pointer:
+ * invalidated by cache mutation, including insertion. */
 const acr_gen1_rank_result *acr_gen1_rank_find(const acr_gen1_rank_cache *c, const char *x, const char *y);
 
 /* The file. Reading starts `c` afresh with `key`; lines from a file whose

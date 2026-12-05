@@ -2673,8 +2673,6 @@ int main(int argc, char **argv) {
      * ACR_WINDOW=WxH wins over the window size (screenshots at other shapes). */
     settings_load();
     const int requested_msaa = settings_msaa_samples(g_settings.msaa);
-    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, requested_msaa > 0 ? 1 : 0);
-    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, requested_msaa);
     acr_gen1_ai_set_options(ACR_GEN1_BRAIN_ORIGINAL, ACR_GEN1_STYLE_NATIVE);
     int win_w = 1280, win_h = 720;
     settings_window_size(g_settings.window, &win_w, &win_h);
@@ -2687,14 +2685,19 @@ int main(int argc, char **argv) {
     if (window_env && SDL_sscanf(SDL_getenv("ACR_WINDOW"), "%dx%d", &win_w, &win_h) != 2) { win_w = 1280; win_h = 720; }
     /* The ACR Ranker's fight processes (docs/RANKINGS.md) run without showing a window. */
     if (SDL_getenv("ACR_HIDDEN")) wflags |= SDL_WINDOW_HIDDEN;
-    SDL_Window *window = SDL_CreateWindow("Armored-CoreR test build", win_w, win_h, wflags);
-    SDL_GLContext gl = window ? SDL_GL_CreateContext(window) : NULL;
-    if (!gl) {
-        if (window) SDL_DestroyWindow(window);
-        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
-        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+    SDL_Window *window = NULL;
+    SDL_GLContext gl = NULL;
+    /* Prefer the nearest lower supported quality rather than dropping
+     * directly from 8x to no multisampling. Keep the user's request. */
+    for (int samples = requested_msaa; ; samples = samples > 2 ? samples / 2 : 0) {
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, samples > 0 ? 1 : 0);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, samples);
         window = SDL_CreateWindow("Armored-CoreR test build", win_w, win_h, wflags);
         gl = window ? SDL_GL_CreateContext(window) : NULL;
+        if (gl) break;
+        if (window) SDL_DestroyWindow(window);
+        window = NULL;
+        if (!samples) break;
     }
 #ifdef ACR_GLES
     if (!gl) {

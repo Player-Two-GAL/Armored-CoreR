@@ -2620,8 +2620,8 @@ int main(int argc, char **argv) {
     int parts[SLOT_COUNT];
     parse_args(argc, argv, &dir, parts);
 
-    /* OpenGL 2.1 at the screen's own resolution, 4x anti-aliasing when the
-     * driver offers it (the GLES build: OpenGL ES 3.0, else 2.0). */
+    /* OpenGL 2.1 at the screen's own resolution, configurable anti-aliasing
+     * when the driver offers it (GLES: OpenGL ES 3.0, else 2.0). */
 #ifdef ACR_GLES
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -2638,11 +2638,12 @@ int main(int argc, char **argv) {
 #else
     SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
-    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
-    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
-    /* SETTINGS > VIDEO picks the window's size and fullscreen; ACR_WINDOW=WxH
-     * wins over it (screenshots at other shapes). */
+    /* SETTINGS > VIDEO picks the requested MSAA, window size and fullscreen.
+     * ACR_WINDOW=WxH wins over the window size (screenshots at other shapes). */
     settings_load();
+    const int requested_msaa = settings_msaa_samples(g_settings.msaa);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, requested_msaa > 0 ? 1 : 0);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, requested_msaa);
     acr_gen1_ai_set_options(ACR_GEN1_BRAIN_ORIGINAL, ACR_GEN1_STYLE_NATIVE);
     int win_w = 1280, win_h = 720;
     settings_window_size(g_settings.window, &win_w, &win_h);
@@ -2682,6 +2683,13 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return 1;
     }
+    int msaa_buffers = 0, actual_msaa = -1;
+    if (SDL_GL_GetAttribute(SDL_GL_MULTISAMPLEBUFFERS, &msaa_buffers)) {
+        if (!msaa_buffers) actual_msaa = 0;
+        else if (!SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &actual_msaa)) actual_msaa = -1;
+    }
+    settings_set_effective_msaa(requested_msaa, actual_msaa);
+    SDL_Log("graphics: MSAA requested=%d actual=%d", requested_msaa, actual_msaa);
     SDL_GL_SetSwapInterval(1);
     if (g_settings.fullscreen && !window_env && !g_ranker && !g_rank) SDL_SetWindowFullscreen(window, true);
     acr_light_default(&g_light);

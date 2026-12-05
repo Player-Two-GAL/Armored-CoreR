@@ -14,6 +14,7 @@
 #include "garage.h"
 
 #define SETTINGS_WINDOW_SIZES 5
+#define SETTINGS_MSAA_MODES 4
 
 typedef struct game_settings {
     int fullscreen;    /* 0 window, 1 fullscreen */
@@ -31,6 +32,7 @@ typedef struct game_settings {
                           applies from the next stage loaded (acr_gen1_stage.h) */
     int hud_color;     /* HUD_LOOK_*: what the fight HUD draws in place of green (0 green, the standard) */
     int lock_sight;    /* HUD_LOOK_SIGHT_*: 0 small (the game's hairline), 1 medium, 2 large (thicker inward) */
+    int msaa;          /* 0 off, 1 2x, 2 4x, 3 8x; applied at graphics initialization */
     int autosave;      /* 1 the game saves by itself (standard); 0 only DATA > SAVE writes the save */
 } game_settings;
 
@@ -42,6 +44,8 @@ void settings_defaults(void);
 void settings_load(void);
 int  settings_save(void);
 void settings_window_size(int index, int *w, int *h);
+int settings_msaa_samples(int index);
+void settings_set_effective_msaa(int samples);
 
 typedef struct settings_ui {
     int page;          /* 0 VIDEO, 1 AUDIO, 2 TEST OPPONENT (Gen 2 builds) */

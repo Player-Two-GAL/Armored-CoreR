@@ -318,6 +318,11 @@ typedef struct acr_gen1_fighter {
                                                 * units, standing), measured on the core's model (point 1 of its
                                                 * point list, 0x8005A8D4); intercept_at_ok 0: the old stand-in */
     uint8_t  intercept_at_ok;
+    int16_t  blade_at[3];                      /* the blade arm's hand: right, up, ahead of the feet (world units,
+                                                * standing, measured on the arms' model; to an 8-unit grid). The
+                                                * Human PLUS waves start there (the blade line's point A, ACG1PLUS
+                                                * mapping/blade.md 7); blade_at_ok 0: the AC's middle */
+    uint8_t  blade_at_ok;
     uint16_t hit_flash;                        /* ticks of the "HIT" blink (player block +0x24C) */
     /* Camera swing (presentation; camera record +0x2C / +0x2E, VS
      * 0x8008774C): the chase camera's pitch and yaw offsets from the view
@@ -368,7 +373,24 @@ typedef struct acr_gen1_fighter {
      * 2 left, 3 right) and hit_air (taken in the air), so the drawing can
      * start the flinch animation (37-40, air 41-44). */
     uint8_t  hit_seq, hit_side, hit_air;
+    /* [Gen 2] An Armored Core 2 body in the fight (acr_gen2_body_fit sets
+     * these; gen2 = 0: a Gen 1 AC, none of them used). Hits on it take AC2's
+     * rules (docs/research/gen2-archive.md "What a hit does"): damage x
+     * gen2_damage_pct / 100 (360: AC2's VS rate), stagger frames = impact x
+     * 40.96 / gen2_stability (at most 60), AC2 temperature cooled by its own
+     * radiator, and above the core's limit an overheat of -2 AP a frame until
+     * it has cooled to 0. Temperatures and cooling in 1/10000ths; the battle
+     * runs ACR_GEN2_FRAMES_X1000 / 1000 AC2 frames a step. */
+    uint8_t  gen2, gen2_overheat, gen2_stability;
+    uint16_t gen2_damage_pct;
+    int32_t  gen2_temp, gen2_temp_limit, gen2_cool, gen2_cool_over;
+    int32_t  gen2_frame_acc;                   /* thousandths of a frame owed */
 } acr_gen1_fighter;
+
+/* [Gen 2] AC2 frames in one Gen 1 step, x 1000 (60 / 22.003). */
+#define ACR_GEN2_FRAMES_X1000 2727
+#define ACR_GEN2_STAGGER_MAX  60   /* frames (0x1404F8) */
+#define ACR_GEN2_OVERHEAT_AP  2    /* AP a frame (overheat_damage) */
 
 typedef struct acr_gen1_shot {
     uint8_t  active, owner, weapon;            /* owner: a fighter, or ACR_GEN1_UNIT(u) */
@@ -572,6 +594,7 @@ typedef struct acr_gen1_unit {
     uint8_t  down;                             /* ticks since destroyed, 0 = alive */
     uint8_t  quiet;                            /* it was removed, not blown up: no explosion (mission 2's drone with no floor under it) */
     int8_t   target;                           /* fighter it aims at, -1 none */
+    int16_t  hit_by;                           /* who hit it last (a fighter, or a unit id), -1 none: the one that downs it scores the kill */
     uint8_t  hit_flash;                        /* ticks of the hit blink */
     uint8_t  record;                           /* its chunk 13 record (the script's name for it), 0 = none */
     uint8_t  wait;                             /* ACR_GEN1_WAIT_*: waiting for the map's script (active 0) */
@@ -899,6 +922,10 @@ int32_t acr_gen1_battle_rand(acr_gen1_battle *b);
 int acr_gen1_battle_fighters(const acr_gen1_battle *b);
 /* Fighter i's team: its team field, or i in the old two-AC fight. */
 int acr_gen1_battle_team(const acr_gen1_battle *b, int i);
+/* Units of the other side downed by a fighter of team `team` (the last hit
+ * on each was that fighter's): our mission files' pay per kill
+ * (acr_gen1_custom.h kill_pay). Kills by allied units don't count. */
+int acr_gen1_battle_fighter_kills(const acr_gen1_battle *b, int team);
 /* Fighter i's target, -1 none (or a unit: see _target_any). */
 int acr_gen1_battle_target(const acr_gen1_battle *b, int i);
 /* The same, units included: a fighter, ACR_GEN1_UNIT(u), or -1. */

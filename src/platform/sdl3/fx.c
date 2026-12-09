@@ -3,6 +3,7 @@
  * here is matched by eye to the original for now, not mapped from its code
  * yet. Sizes are world units (an AC stands about 212 tall), times ms. */
 #include "fx.h"
+#include "../../gen1/acr_gen1_stage.h"
 #include "acr_gen1_eac.h"
 
 #include <SDL3/SDL.h>
@@ -25,9 +26,10 @@ enum {
     SH_SMOKE,      /* 12: smoke cloud */
     SH_SHOTS,      /* 15: shot sprites (grey, tinted when drawn) */
     SH_GLOW,       /* 24: round glow (energy) */
+    SH_PUFF,       /* not on the disc: a soft round cloud made here (LANDING / BOOST DUST) */
     SH_COUNT
 };
-static const uint8_t k_sheet_file[SH_COUNT] = { 0, 3, 4, 5, 6, 8, 11, 12, 15, 24 };
+static const uint8_t k_sheet_file[SH_COUNT] = { 0, 3, 4, 5, 6, 8, 11, 12, 15, 24, 255 };
 static uint32_t g_tex[SH_COUNT];
 static int g_tex_w[SH_COUNT], g_tex_h[SH_COUNT];
 
@@ -254,10 +256,37 @@ static uint32_t load_png(const char *path, int *w, int *h) {
     return tex;
 }
 
+/* SH_PUFF: white, opaque in the middle and fading to nothing at the
+ * edge, a little lumpy. The disc's smoke picture (fx-12) is a tall band
+ * meant for columns, and its squares show when it is used as a puff. */
+static uint32_t puff_texture(int *w, int *h) {
+    enum { N = 64 };
+    static uint8_t rgba[N * N * 4];
+    uint32_t seed = 0x1234567u;
+    float bump[8];
+    for (int i = 0; i < 8; ++i) { seed = seed * 1664525u + 1013904223u; bump[i] = (float)(seed >> 8) / 16777216.0f; }
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            const float dx = (x + 0.5f) / (N * 0.5f) - 1.0f, dy = (y + 0.5f) / (N * 0.5f) - 1.0f;
+            const float a = atan2f(dy, dx), d = sqrtf(dx * dx + dy * dy);
+            const float edge = 0.82f + 0.12f * (bump[(int)((a + 3.1416f) / 6.2832f * 8.0f) & 7] - 0.5f) * 2.0f * 0.5f
+                               + 0.05f * sinf(a * 5.0f + bump[0] * 6.0f);
+            float k = 1.0f - d / edge;
+            k = k <= 0 ? 0 : k > 1 ? 1 : k;
+            k = k * k * (3.0f - 2.0f * k);
+            uint8_t *c = rgba + 4 * (y * N + x);
+            c[0] = c[1] = c[2] = (uint8_t)(225 + 30 * k);
+            c[3] = (uint8_t)(255 * k);
+        }
+    *w = *h = N;
+    return acr_render_texture(rgba, N, N, 0);
+}
+
 int fx_load(const char *import_dir) {
     int found = 1;
     for (int i = 0; i < SH_COUNT; ++i) {
         if (g_tex[i]) continue;
+        if (k_sheet_file[i] == 255) { g_tex[i] = puff_texture(&g_tex_w[i], &g_tex_h[i]); continue; }
         char path[1024];
         SDL_snprintf(path, sizeof path, "%s/fx/fx-%02u.png", import_dir, (unsigned)k_sheet_file[i]);
         g_trim_dark = i != SH_DEBRIS && i != SH_SMOKE;
@@ -283,6 +312,7 @@ typedef struct part {
     float loop_ms;        /* > 0: frames cycle this fast instead of playing once */
     float spin;           /* turn of the picture (smoke, fireballs) */
     float rise;           /* units a ms upward (smoke) */
+    float grav;           /* units a ms, a ms, downward (water drops, skid sparks) */
     uint16_t atlas_first; /* atlas parts (sheet SH_COUNT): their frames are */
     uint8_t  atlas_count; /* atlas sprites first .. first + count - 1 */
     uint8_t  follow;      /* > 0: rides along with fighter follow - 1 (its death blast) */
@@ -411,10 +441,38 @@ static int g_ap_ok;
 static fx_rig g_rig[ACR_GEN1_MAX_FIGHTERS];
 static uint8_t g_rig_ok[ACR_GEN1_MAX_FIGHTERS];
 static uint8_t g_boosting[ACR_GEN1_MAX_FIGHTERS];
+/* HEAT HAZE: how hot the air behind each AC's booster is (0..1): up over
+ * 0.15 s as it lights, down over 0.5 s once it stops. */
+static float g_heat[ACR_GEN1_MAX_FIGHTERS];
+/* HEAT HAZE at the barrels: hot air left where an energy weapon fired,
+ * riding along with the AC that fired it (offset from its feet). */
+#define FX_HEAT_PUFFS 16
+static struct { uint8_t on; uint8_t owner; float off[3], age, seed; } g_heat_puff[FX_HEAT_PUFFS];
 static float g_boost_ms[ACR_GEN1_MAX_FIGHTERS];   /* how long the boost has burned (ignition flare) */
 /* The blade's slash trail: the beam's last few spots, newest first. */
 #define FX_TRAIL 10
 static struct { int n; float t[FX_TRAIL]; float base[FX_TRAIL][3], end[FX_TRAIL][3]; } g_trail[ACR_GEN1_MAX_FIGHTERS];
+/* CONTRAILS: per fighter, the floor it last stood on, each nozzle's last puff (contrail). */
+#define CON_PTS 40
+static struct {
+    float ground;                 /* the floor it last stood on */
+    int on_ms;                    /* how long the line has been laid (fade in) */
+    int n[4];                     /* per nozzle: points, newest first */
+    float p[4][CON_PTS][3], age[4][CON_PTS];
+    uint8_t cut[4][CON_PTS];      /* 1: no line from this point to the older one */
+} g_con[ACR_GEN1_MAX_FIGHTERS];
+/* LANDING DUST / BOOST DUST: per fighter, in the air last frame, and the
+ * time toward the next dust puff and skid spark. */
+static struct {
+    uint8_t ok, was_air;
+    float dust_ms, skid_ms;
+    float walked;                 /* WATER SPLASHES: units walked in water since the last step */
+    uint8_t foot;                 /* which foot splashes next */
+    float smoke_ms;               /* DAMAGE SMOKE: time toward the next puff */
+} g_ground[ACR_GEN1_MAX_FIGHTERS];
+static int g_dmg_smoke, g_splashes;
+void fx_set_damage_smoke(int on) { g_dmg_smoke = on; }
+void fx_set_water_splashes(int on) { g_splashes = on; }
 static uint8_t g_unit_down[ACR_GEN1_MAX_UNITS];   /* each unit's down counter last seen */
 static uint64_t g_last_ns;
 /* Parts spawned while this is set (fighter + 1) move with that AC, so its
@@ -461,7 +519,11 @@ void fx_reset(void) {
     memset(g_part, 0, sizeof g_part);
     memset(g_chip, 0, sizeof g_chip);
     memset(g_boosting, 0, sizeof g_boosting);
+    memset(g_heat, 0, sizeof g_heat);
+    memset(g_heat_puff, 0, sizeof g_heat_puff);
     memset(g_trail, 0, sizeof g_trail);
+    memset(g_con, 0, sizeof g_con);
+    memset(g_ground, 0, sizeof g_ground);
     memset(g_ribbon, 0, sizeof g_ribbon);
     memset(g_iline, 0, sizeof g_iline);
     g_iseq_ok = 0;
@@ -743,11 +805,16 @@ static void rig_of(const acr_gen1_battle *b, int k, fx_rig *r) {
 
 /* A boost lighting: a hot flash at each nozzle, and dust off the floor
  * when it starts on the ground. */
-static void boost_ignite(const fx_rig *r, int on_ground, const float feet[3]) {
+/* `fighter`: the hot flash at the nozzles rides along with that AC (user,
+ * 2026-12-07: it stayed where the boost lit while the AC shot away); the
+ * dust stays on the ground where it was kicked up. */
+static void boost_ignite(const fx_rig *r, int on_ground, const float feet[3], int fighter) {
+    g_follow = (uint8_t)(fighter + 1);
     for (int n = 0; n < r->nozzles; ++n) {
         part *f = spawn(SH_FLASH, 4, B_ADD, r->nozzle[n], 120, 30, 75, 255, 215, 150, 255);
         f->spin = rnd() * 6.283f;
     }
+    g_follow = 0;
     if (on_ground)
         for (int i = 0; i < 2; ++i) {
             const float q[3] = { feet[0] + r->back[0] * (40 + i * 40) + (rnd() - 0.5f) * 30, feet[1] + 15,
@@ -831,6 +898,7 @@ static void ac_feet(const acr_gen1_battle *b, int k, float p[3]) {
  * shot was last drawn, and flashed and chipped an AC standing beside the
  * wall that had stopped the shot (user report, 2026-12-02). A shot the
  * fight has no note for (shot down, burnt out, split) is never a hit. */
+static void shot_water(const acr_gen1_battle *b, const float at[3]);
 static void shot_ended(const acr_gen1_battle *b, int k) {
     const float *p = g_seen[k].p, *st = g_seen[k].step;
     const acr_gen1_shot_end *e = acr_gen1_battle_shot_end(b, g_seen[k].serial);
@@ -878,6 +946,7 @@ static void shot_ended(const acr_gen1_battle *b, int k) {
     float q[3];
     for (int i = 0; i < 3; ++i) q[i] = wall ? at[i] : p[i] + st[i] * 0.5f;
     if (wall) p = q;                                    /* on the wall, not short of it or past it */
+    if (wall && g_splashes) shot_water(b, q);           /* GRAPHICS > WATER SPLASHES */
     ghost_add(k, out ? p : q);
     if (g_seen[k].fl && g_seen[k].fl->timed && out) { model_blast(k, p); return; }   /* the fuse ran out */
     if (g_seen[k].fl && g_seen[k].fl->family >= 0 && out) return;     /* out of range: just gone */
@@ -889,6 +958,13 @@ static void shot_ended(const acr_gen1_battle *b, int k) {
     hit_wall(q, g_seen[k].energy);
 }
 
+/* Desert stages (owner, 2026-12-08: "On desert maps can we make the
+ * trails black and smokey instead of white"): missile and rocket trails,
+ * and CONTRAILS, become dark smoke puffs. Not on the disc. main.c passes
+ * demo_stage_desert each frame. */
+static int g_desert;
+void fx_set_desert(int on) { g_desert = on; }
+
 /* Behind a missile: a thin, clear white line (user, 2026-11-26: not
  * smoke), dots of glow close together that thin out and fade where they
  * are. Rockets keep their smoke puffs. */
@@ -897,13 +973,16 @@ static void missile_trail(int k, float dt, int smoke) {
     float *t = g_seen[k].trail, *p = g_seen[k].p;
     const float dx = p[0] - t[0], dy = p[1] - t[1], dz = p[2] - t[2];
     const float len = sqrtf(dx * dx + dy * dy + dz * dz);
-    const float gap = smoke ? 45.0f : 20.0f;
+    const float gap = smoke || g_desert ? 45.0f : 20.0f;
     int n = (int)(len / gap);
-    if (n > (smoke ? 8 : 24)) n = smoke ? 8 : 24;
+    if (n > (smoke || g_desert ? 8 : 24)) n = smoke || g_desert ? 8 : 24;
     for (int i = 1; i <= n; ++i) {
         const float u = (float)i / (float)(n);
         const float q[3] = { t[0] + dx * u, t[1] + dy * u, t[2] + dz * u };
-        if (smoke) {
+        if (g_desert) {   /* desert: black smoke, missiles and rockets alike */
+            part *s = spawn(SH_PUFF, 1, B_SEMI, q, 900 + rnd() * 400, 35, 170 + rnd() * 50, 26, 24, 22, 215);
+            s->spin = rnd() * 6.283f; s->rise = 0.03f;
+        } else if (smoke) {
             part *s = spawn(SH_SMOKE, 1, B_SEMI, q, 650 + rnd() * 200, 22, 75, 185, 185, 185, 130);
             s->spin = rnd() * 6.283f; s->rise = 0.035f;
         } else {
@@ -911,6 +990,415 @@ static void missile_trail(int k, float dt, int smoke) {
         }
     }
     if (n) memcpy(t, p, sizeof g_seen[k].trail);
+}
+
+/* CONTRAILS (SETTINGS > GRAPHICS, 2026-12-07; docs/GRAPHICS.md): not on
+ * the disc. On stages with an open blue sky (demo_stage_blue_sky), an AC
+ * boosting in the air high and fast enough leaves thin white lines from its
+ * nozzles, like a plane's, that widen and fade. The owner's picture: only
+ * while the boosters run, above a height and a speed. */
+static int g_contrails;
+void fx_set_contrails(int on) { g_contrails = on; }
+#define CONTRAIL_SMOKE_GAP 60.0f  /* smoke: a puff every 60 units (fewer, bigger than the white points) */
+#define CONTRAIL_HEIGHT 400.0f    /* above where the AC last stood: about two thirds of an AC's height */
+#define CONTRAIL_SPEED  40.0f     /* world units a tick (about 880 a second): an air boost flies 50-60 */
+#define CONTRAIL_GAP    40.0f     /* a new point every 40 units of flight */
+#define CONTRAIL_LIFE   1400.0f   /* ms a point lasts: the line is about 1.4 s of flight long */
+static void contrail(const acr_gen1_battle *b, int k, float dt, int on) {
+    float feet[3];
+    ac_feet(b, k, feet);
+    const acr_gen1_ac *ac = &b->f[k].ac;
+    if (ac->state != ACR_GEN1_AIR) g_con[k].ground = feet[1];
+    /* world units a tick, any direction (the fight's own velocity) */
+    const float speed = sqrtf((float)ac->vx * (float)ac->vx + (float)ac->vy * (float)ac->vy + (float)ac->vz * (float)ac->vz) / 64.0f;
+    for (int q = 0; q < 4; ++q) {   /* age the line; old points drop off */
+        for (int i = 0; i < g_con[k].n[q]; ++i) g_con[k].age[q][i] += dt;
+        while (g_con[k].n[q] && g_con[k].age[q][g_con[k].n[q] - 1] > CONTRAIL_LIFE) --g_con[k].n[q];
+    }
+    const int want = g_contrails && on && g_ap_ok && ac->state == ACR_GEN1_AIR &&
+                     feet[1] - g_con[k].ground >= CONTRAIL_HEIGHT && speed >= CONTRAIL_SPEED;
+    if (!want) { g_con[k].on_ms = 0; return; }
+    fx_rig r;
+    rig_of(b, k, &r);
+    const int nn = r.nozzles < 4 ? r.nozzles : 4;
+    for (int q = 0; q < nn; ++q) {
+        const float *p = r.nozzle[q];
+        int *n = &g_con[k].n[q];
+        const int fresh = !g_con[k].on_ms || !*n;
+        if (!fresh) {
+            const float *t = g_con[k].p[q][0];
+            const float dx = p[0] - t[0], dy = p[1] - t[1], dz = p[2] - t[2];
+            const float gap = g_desert ? CONTRAIL_SMOKE_GAP : CONTRAIL_GAP;
+            if (dx * dx + dy * dy + dz * dz < gap * gap) continue;
+        }
+        if (g_desert) {   /* desert: dark puffs from the last point to here (filled in on slow frames), no white line */
+            const float *t = fresh ? p : g_con[k].p[q][0];
+            const float d[3] = { p[0] - t[0], p[1] - t[1], p[2] - t[2] };
+            int m_n = (int)(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / CONTRAIL_SMOKE_GAP);
+            if (m_n < 1) m_n = 1;
+            if (m_n > 12) m_n = 12;
+            for (int j = 1; j <= m_n; ++j) {
+                const float u = (float)j / (float)m_n;
+                const float c[3] = { t[0] + d[0] * u, t[1] + d[1] * u, t[2] + d[2] * u };
+                part *m = spawn(SH_PUFF, 1, B_SEMI, c, CONTRAIL_LIFE + rnd() * 600.0f, 60.0f, 480.0f + rnd() * 120.0f,
+                                14, 13, 12, 205);
+                m->spin = rnd() * 6.283f; m->rise = 0.03f;
+            }
+        }
+        if (*n == CON_PTS) --*n;
+        memmove(g_con[k].p[q][1], g_con[k].p[q][0], sizeof g_con[k].p[q][0] * (size_t)*n);
+        memmove(&g_con[k].age[q][1], &g_con[k].age[q][0], sizeof g_con[k].age[q][0] * (size_t)*n);
+        memmove(&g_con[k].cut[q][1], &g_con[k].cut[q][0], sizeof g_con[k].cut[q][0] * (size_t)*n);
+        memcpy(g_con[k].p[q][0], p, sizeof g_con[k].p[q][0]);
+        g_con[k].age[q][0] = 0.0f;
+        g_con[k].cut[q][0] = 0;
+        if (fresh && *n) g_con[k].cut[q][0] = 1;   /* a new line: not joined to the last one */
+        ++*n;
+    }
+    g_con[k].on_ms += (int)dt + 1;
+}
+static void streak(const float tail[3], const float head[3], float width, const float eye[3],
+                   int sheet, rect r, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca);
+/* The lines, as thin white ribbons that widen and fade with age, added
+ * faintly so they whiten the sky behind them. */
+static void draw_contrails(const float eye[3]) {
+    if (g_desert) return;   /* desert: the puffs are ordinary particles */
+    for (int k = 0; k < ACR_GEN1_MAX_FIGHTERS; ++k)
+        for (int q = 0; q < 4; ++q)
+            for (int i = 0; i + 1 < g_con[k].n[q]; ++i) {
+                if (g_con[k].cut[q][i]) continue;
+                const float age = g_con[k].age[q][i + 1];
+                const float fade = 1.0f - age / CONTRAIL_LIFE;
+                if (fade <= 0.0f) continue;
+                /* condensing: nothing at the nozzle, full a tenth of a second
+                 * back, so the line forms behind the AC, not on it */
+                const float form = SDL_clamp((g_con[k].age[q][i] - 20.0f) / 100.0f, 0.0f, 1.0f);
+                const uint8_t c = (uint8_t)(120.0f * fade * form);
+                if (!c) continue;
+                static const rect k_mid = { 160, 20, 32, 24 };   /* the capsule's straight middle: no round ends */
+                streak(g_con[k].p[q][i + 1], g_con[k].p[q][i], 30.0f + age * 0.035f, eye, SH_SHOTS, k_mid, c, c,
+                       (uint8_t)SDL_min(255, c + 6), 255);
+            }
+}
+
+/* LANDING DUST and BOOST DUST (SETTINGS > GRAPHICS, 2026-12-07;
+ * docs/GRAPHICS.md): not on the disc, matched by eye. The disc's only
+ * ground dust is the two puffs when a boost lights on the ground
+ * (boost_ignite), which stay as they were. Water is the stage's own: the
+ * "flag 1" surfaces ACs pass through (acr_gen1_stage_water_probe; ACG1PLUS
+ * mapping/ambient-sound.md 3). */
+static int g_land_dust, g_boost_dust;
+void fx_set_landing_dust(int on) { g_land_dust = on; }
+void fx_set_boost_dust(int on) { g_boost_dust = on; }
+
+/* The water surface the AC stands in (world, y up), or 0 when it is on dry
+ * ground: water between its feet and the top of its body (212 high). */
+static int in_water(const acr_gen1_battle *b, int k, float *surface) {
+    if (!b->stage) return 0;
+    const acr_gen1_ac *ac = &b->f[k].ac;
+    const int32_t pos[3] = { ac->x / 64, ac->y / 64, ac->z / 64 };
+    int32_t wy;
+    if (!acr_gen1_stage_water_probe(b->stage, pos, ACR_GEN1_STAGE_PROBE_HALF, ACR_GEN1_STAGE_BOX_HEIGHT, &wy)) return 0;
+    if (wy > pos[1] + 8 || wy < pos[1] - ACR_GEN1_STAGE_BOX_HEIGHT) return 0;
+    *surface = -(float)wy;
+    return 1;
+}
+
+/* One dust cloud on the ground at p, drifting along v (units a ms). */
+static void dust_puff(const float p[3], const float v[3], float life, float s0, float s1, uint8_t a) {
+    part *d = spawn(SH_PUFF, 1, B_SEMI, p, life, s0, s1, 165, 158, 145, a);
+    d->spin = rnd() * 6.283f; d->rise = 0.02f;
+    if (v) memcpy(d->v, v, sizeof d->v);
+}
+
+/* White water thrown up at p: a drop that arcs and falls back. */
+static void water_drop(const float p[3], float up, float out, float ang, float size) {
+    part *w = spawn(SH_GLOW, 1, B_ADD, p, 520 + rnd() * 260, size, size * 0.5f, 170, 205, 235, 190);
+    w->v[0] = cosf(ang) * out; w->v[1] = up; w->v[2] = sinf(ang) * out;
+    w->grav = 0.0016f;
+}
+
+/* Spray / mist on the water's surface at p, drifting along v. */
+static void water_mist(const float p[3], const float v[3], float life, float s0, float s1, uint8_t a) {
+    part *m = spawn(SH_PUFF, 1, B_SEMI, p, life, s0, s1, 215, 232, 245, a);
+    m->spin = rnd() * 6.283f; m->rise = 0.04f;
+    if (v) memcpy(m->v, v, sizeof m->v);
+}
+
+/* A touchdown: `hard` 0.3 (a hop) .. 1.6 (a long fall), 1 the game's hard
+ * landing (ACR_GEN1_LAND_HARD_VY). */
+static void landing_fx(const float feet[3], float hard, int water, float surface) {
+    const int n = 6 + (int)(hard * 6.0f);
+    const float a0 = rnd() * 6.283f;
+    for (int i = 0; i < n; ++i) {
+        const float a = a0 + (float)i * 6.283f / (float)n + (rnd() - 0.5f) * 0.3f;
+        const float sp = (0.10f + 0.10f * hard) * (0.8f + rnd() * 0.4f);
+        const float v[3] = { cosf(a) * sp, 0.0f, sinf(a) * sp };
+        if (water) {
+            const float q[3] = { feet[0] + cosf(a) * 40, surface + 30 + 15 * hard, feet[2] + sinf(a) * 40 };
+            water_mist(q, v, 700 + 250 * hard, 50, 110 + 50 * hard, (uint8_t)(140 + 60 * SDL_min(hard, 1.0f)));
+        } else {
+            const float q[3] = { feet[0] + cosf(a) * 35, feet[1] + 30 + 15 * hard, feet[2] + sinf(a) * 35 };
+            dust_puff(q, v, 700 + 250 * hard, 50, 110 + 50 * hard, (uint8_t)(120 + 60 * SDL_min(hard, 1.0f)));
+        }
+    }
+    if (!water) return;
+    /* the splash: a crown of drops round the feet and a white burst */
+    const int drops = 10 + (int)(hard * 10.0f);
+    for (int i = 0; i < drops; ++i) {
+        const float a = rnd() * 6.283f, r = 30 + rnd() * 40;
+        const float q[3] = { feet[0] + cosf(a) * r, surface + 4, feet[2] + sinf(a) * r };
+        water_drop(q, (0.40f + rnd() * 0.30f) * (0.7f + 0.3f * hard), 0.06f + rnd() * 0.08f, a, 14 + rnd() * 8);
+    }
+    const float c[3] = { feet[0], surface + 70, feet[2] };
+    part *w = spawn(SH_PUFF, 1, B_SEMI, c, 480, 70, 170 + 50 * hard, 235, 245, 255, 200);
+    w->spin = rnd() * 6.283f; w->rise = 0.12f;
+}
+
+static void ground_fx(const acr_gen1_battle *b, int k, float dt, int boosting_now) {
+    const acr_gen1_fighter *f = &b->f[k];
+    const acr_gen1_ac *ac = &f->ac;
+    const int air = ac->state == ACR_GEN1_AIR;
+    float feet[3], surface = 0.0f;
+    ac_feet(b, k, feet);
+    if (g_land_dust && g_ground[k].ok && g_ground[k].was_air && !air && g_ap_ok && f->ap > 0) {
+        const float hard = SDL_clamp((float)ac->vy_at_touchdown / (float)ACR_GEN1_LAND_HARD_VY, 0.3f, 1.6f);
+        const int water = in_water(b, k, &surface);
+        landing_fx(feet, hard, water, surface);
+    }
+    g_ground[k].was_air = (uint8_t)air;
+    g_ground[k].ok = 1;
+    if (!g_boost_dust || air || f->ap <= 0 || !g_ap_ok) { g_ground[k].dust_ms = g_ground[k].skid_ms = 0; return; }
+    /* world units a tick along the ground */
+    const float speed = sqrtf((float)ac->vx * (float)ac->vx + (float)ac->vz * (float)ac->vz) / 64.0f;
+    const float dir[2] = { speed > 0.01f ? (float)ac->vx / 64.0f / speed : 0.0f, speed > 0.01f ? (float)ac->vz / 64.0f / speed : 0.0f };
+    const int skid = ac->gb == ACR_GEN1_GB_SLIDE && speed >= 6.0f;
+    const int dusting = (boosting_now && speed >= 12.0f) || skid;
+    if (!dusting) { g_ground[k].dust_ms = g_ground[k].skid_ms = 0; return; }
+    const int water = in_water(b, k, &surface);
+    g_ground[k].dust_ms += dt;
+    while (g_ground[k].dust_ms >= 45.0f) {   /* about a Gen 1 tick */
+        g_ground[k].dust_ms -= 45.0f;
+        for (int i = 0; i < 2; ++i) {
+            const float side = (rnd() - 0.5f) * 70.0f, lift = 18.0f + rnd() * 26.0f;
+            const float q[3] = { feet[0] - dir[0] * (30 + rnd() * 40) - dir[1] * side, (water ? surface : feet[1]) + lift,
+                                 feet[2] - dir[1] * (30 + rnd() * 30) + dir[0] * side };
+            /* kicked back a little against the way it goes, then left behind */
+            const float v[3] = { -dir[0] * 0.05f + (rnd() - 0.5f) * 0.04f, 0.0f, -dir[1] * 0.05f + (rnd() - 0.5f) * 0.04f };
+            const float grow = 100.0f + rnd() * 60.0f;
+            if (water) water_mist(q, v, 800, 40, grow, 130);
+            else dust_puff(q, v, 800, 40, grow, skid ? 130 : 110);
+        }
+        if (water && rnd() < 0.6f) {
+            const float q[3] = { feet[0] - dir[0] * 40, surface + 4, feet[2] - dir[1] * 40 };
+            water_drop(q, 0.20f + rnd() * 0.15f, 0.04f + rnd() * 0.05f, atan2f(-dir[1], -dir[0]) + (rnd() - 0.5f) * 1.4f, 14);
+        }
+    }
+    if (!skid || water) { g_ground[k].skid_ms = 0; return; }
+    /* skidding to a stop: sparks off both feet, thrown forward and up */
+    g_ground[k].skid_ms += dt;
+    while (g_ground[k].skid_ms >= 30.0f) {
+        g_ground[k].skid_ms -= 30.0f;
+        for (int s2 = -1; s2 <= 1; s2 += 2) {
+            const float q[3] = { feet[0] - dir[1] * 30.0f * (float)s2 + dir[0] * 10, feet[1] + 6,
+                                 feet[2] + dir[0] * 30.0f * (float)s2 + dir[1] * 10 };
+            part *c = spawn(SH_SPARKS, 2, B_ADD, q, 160, 40, 60, 255, 215, 150, 255);
+            c->spin = rnd() * 6.283f;
+            const float out = 0.25f + rnd() * 0.2f;
+            c->v[0] = dir[0] * out + (rnd() - 0.5f) * 0.12f;
+            c->v[1] = 0.10f + rnd() * 0.15f;
+            c->v[2] = dir[1] * out + (rnd() - 0.5f) * 0.12f;
+            c->grav = 0.0015f;
+        }
+    }
+}
+
+/* WATER SPLASHES (SETTINGS > GRAPHICS, 2026-12-07; docs/GRAPHICS.md). The
+ * disc splashes each footstep of an AC standing in water (effect 40 and
+ * stage sound 65 at the foot, at water level: VS 0x80075D5C, MoA
+ * 0x8007DE50) and puts a ring where a shot lands on water (ACG1PLUS
+ * mapping/ambient-sound.md 3, weapon-effects.md). Effect 40's picture and
+ * the ring are not mapped: drawn here like the landing splash, smaller.
+ * Steps are counted by distance walked (one every 85 units, feet in turn),
+ * not on the walk animation's frames as the disc does. No sound yet. */
+static void small_splash(const float at[3], float surface, float scale) {
+    const int drops = 8 + (int)(6.0f * scale);
+    for (int i = 0; i < drops; ++i) {
+        const float a = rnd() * 6.283f, r = rnd() * 20.0f * scale;
+        const float q[3] = { at[0] + cosf(a) * r, surface + 4, at[2] + sinf(a) * r };
+        water_drop(q, (0.30f + rnd() * 0.25f) * (0.6f + 0.4f * scale), 0.03f + rnd() * 0.06f, a, 12 + rnd() * 8);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const float a = rnd() * 6.283f;
+        const float q[3] = { at[0] + cosf(a) * 15.0f, surface + 25, at[2] + sinf(a) * 15.0f };
+        const float v[3] = { cosf(a) * 0.08f * scale, 0.0f, sinf(a) * 0.08f * scale };
+        water_mist(q, v, 600, 40 * scale, 110 * scale, 160);
+    }
+    const float c[3] = { at[0], surface + 40 * scale, at[2] };
+    part *w = spawn(SH_PUFF, 1, B_SEMI, c, 380, 40 * scale, 100 * scale, 235, 245, 255, 180);
+    w->spin = rnd() * 6.283f; w->rise = 0.10f;
+}
+
+static void shot_water(const acr_gen1_battle *b, const float at[3]) {
+    if (!b->stage) return;
+    /* the water over (or at) where the shot met the stage, at most 400 down */
+    const int32_t pos[3] = { (int32_t)at[0], (int32_t)-at[1], (int32_t)at[2] };
+    int32_t wy;
+    if (!acr_gen1_stage_water_probe(b->stage, pos, 4, 400, &wy)) return;
+    const float surface = -(float)wy;
+    if (at[1] > surface + 12.0f || at[1] < surface - 400.0f) return;
+    small_splash(at, surface, 1.2f);
+}
+
+static void water_steps(const acr_gen1_battle *b, int k, int boosting_now, float dt) {
+    const acr_gen1_fighter *f = &b->f[k];
+    const acr_gen1_ac *ac = &f->ac;
+    float feet[3], surface;
+    const int walking = g_splashes && g_ap_ok && f->ap > 0 && !boosting_now &&
+                        (ac->state == ACR_GEN1_GROUND || ac->state == ACR_GEN1_CROUCH);
+    if (!walking || !in_water(b, k, &surface)) { g_ground[k].walked = 0; return; }
+    /* world units a tick along the ground, walked over dt */
+    const float speed = sqrtf((float)ac->vx * (float)ac->vx + (float)ac->vz * (float)ac->vz) / 64.0f;
+    if (speed < 1.0f) return;
+    g_ground[k].walked += speed * dt / FX_TICK_MS;
+    if (g_ground[k].walked < 85.0f) return;
+    g_ground[k].walked = 0;
+    fx_rig r;
+    rig_of(b, k, &r);
+    ac_feet(b, k, feet);
+    const float side = g_ground[k].foot ? 35.0f : -35.0f;   /* across: the back vector turned a quarter */
+    g_ground[k].foot ^= 1;
+    const float q[3] = { feet[0] - r.back[2] * side - r.back[0] * 20.0f, surface, feet[2] + r.back[0] * side - r.back[2] * 20.0f };
+    small_splash(q, surface, 0.8f);
+}
+
+#define FX_WRECKS 16
+static float g_wreck_pt[FX_WRECKS][4], g_wreck_ms[FX_WRECKS];
+static int g_wrecks;
+void fx_set_wreck_points(const float (*pts)[4], int n) {
+    g_wrecks = n < 0 ? 0 : n > FX_WRECKS ? FX_WRECKS : n;
+    for (int i = 0; i < g_wrecks; ++i) {
+        for (int c = 0; c < 4; ++c) g_wreck_pt[i][c] = pts[i][c];
+        g_wreck_ms[i] = (float)i * 37.0f;   /* not all puffing on the same frame */
+    }
+}
+/* As damage_smoke at no AP left: a dark puff every 60-90 ms, sparks now and
+ * then, but sized to the wreck (pts[i][3], its body height): an AC-sized
+ * puff on a 300-tall gun dome of the map 15 tank was a wisp you could not
+ * see from the fight. */
+static void wreck_smoke(float dt) {
+    for (int i = 0; i < g_wrecks; ++i) {
+        g_wreck_ms[i] += dt;
+        const float every = 60.0f + 30.0f * (float)(i & 1);
+        while (g_wreck_ms[i] >= every) {
+            g_wreck_ms[i] -= every;
+            const float h = g_wreck_pt[i][3] < 150.0f ? 150.0f : g_wreck_pt[i][3];
+            const float q[3] = { g_wreck_pt[i][0] + (rnd() - 0.5f) * h * 0.3f, g_wreck_pt[i][1] + rnd() * h * 0.15f,
+                                 g_wreck_pt[i][2] + (rnd() - 0.5f) * h * 0.3f };
+            part *m = spawn(SH_PUFF, 1, B_SEMI, q, 2400, h * 0.4f, h * 2.2f, 50, 47, 44, 220);
+            m->spin = rnd() * 6.283f; m->rise = 0.09f * h / 150.0f;
+            if (rnd() < 0.25f) {
+                part *c = spawn(SH_SPARKS, 2, B_ADD, q, 160, h * 0.25f, h * 0.4f, 255, 210, 140, 255);
+                c->spin = rnd() * 6.283f;
+            }
+        }
+    }
+}
+
+/* Our own missions' blowing sand (mission file `dust = true`; made up, not
+ * from the disc): wide, faint sand-coloured clouds low over the ground all
+ * round the player, drifting with one wind, thickest far out so the
+ * distance melts into haze. Puffs sit at the player's feet height: it is
+ * meant for flat open maps (map 15's desert). */
+static int g_dust_on;
+static uint8_t g_dust_rgb[3];
+static float g_dust_ms;
+void fx_set_wind_dust(int on, const uint8_t rgb[3]) {
+    g_dust_on = on;
+    if (on && rgb) memcpy(g_dust_rgb, rgb, 3);
+}
+#define DUST_EVERY_MS 45.0f
+static void wind_dust(const acr_gen1_battle *b, float dt) {
+    if (!g_dust_on || acr_gen1_battle_fighters(b) < 1) { g_dust_ms = 0; return; }
+    g_dust_ms += dt;
+    float feet[3];
+    ac_feet(b, 0, feet);
+    while (g_dust_ms >= DUST_EVERY_MS) {
+        g_dust_ms -= DUST_EVERY_MS;
+        const float a = rnd() * 6.2831853f, r = 700.0f + rnd() * rnd() * 10000.0f;
+        const float far = r / 10700.0f;                        /* 0 near .. 1 far: bigger, thicker */
+        const float q[3] = { feet[0] + SDL_cosf(a) * r, feet[1] + 20.0f + rnd() * 90.0f, feet[2] + SDL_sinf(a) * r };
+        /* halfway between the haze and sand (210, 165, 100), so a cloud shows against both */
+        part *d = spawn(SH_PUFF, 1, B_SEMI, q, 5200.0f, 300.0f + 600.0f * far, 1200.0f + 2600.0f * far,
+                        (uint8_t)((g_dust_rgb[0] + 210) / 2), (uint8_t)((g_dust_rgb[1] + 165) / 2), (uint8_t)((g_dust_rgb[2] + 100) / 2),
+                        (uint8_t)(70 + 60 * far));
+        d->spin = rnd() * 6.283f;
+        d->v[0] = 0.55f + rnd() * 0.2f; d->v[2] = 0.18f + rnd() * 0.1f;   /* the wind, units a ms */
+        d->rise = 0.01f;
+    }
+}
+
+/* Fighters whose wreck keeps smoking once down (bit k; our missions' squad,
+ * owner 2026-12-08: "when Salvage Squad are downed let's keep the smoke and
+ * sparks running on downed units"). */
+static unsigned g_down_smoke;
+void fx_set_down_smoke(unsigned fighter_bits) { g_down_smoke = fighter_bits; }
+
+static void damage_smoke(const acr_gen1_battle *b, int k, float dt) {
+    const acr_gen1_fighter *f = &b->f[k];
+    const int wreck = f->ap <= 0 && ((g_down_smoke >> k) & 1u);   /* a downed squad AC: as at no AP left, for good (DAMAGE SMOKE on or off, as the tank's wrecks) */
+    if ((!g_dmg_smoke && !wreck) || !g_ap_ok || (f->ap <= 0 && !wreck) || f->ap_max <= 0 || 2 * f->ap >= f->ap_max) { g_ground[k].smoke_ms = 0; return; }
+    const float frac = f->ap > 0 ? (float)f->ap / (float)f->ap_max : 0.0f;   /* 0 .. 0.5 */
+    const float hurt = 1.0f - frac * 2.0f;                 /* 0 at half AP .. 1 at none */
+    const float every = 220.0f - 160.0f * hurt;            /* ms between puffs */
+    g_ground[k].smoke_ms += dt;
+    while (g_ground[k].smoke_ms >= every) {
+        g_ground[k].smoke_ms -= every;
+        fx_rig r;
+        rig_of(b, k, &r);
+        float feet[3];
+        ac_feet(b, k, feet);
+        const float body = f->legs == ACR_GEN1_LEGS_TWO ? 150.0f : 110.0f;
+        const float q[3] = { feet[0] + r.back[0] * 25 + (rnd() - 0.5f) * 40, feet[1] + body + rnd() * 40,
+                             feet[2] + r.back[2] * 25 + (rnd() - 0.5f) * 40 };
+        const uint8_t grey = (uint8_t)(100 - 50 * hurt);
+        part *m = spawn(SH_PUFF, 1, B_SEMI, q, 1200 + 600 * hurt, 40, 150 + 90 * hurt, grey, (uint8_t)(grey - 3), (uint8_t)(grey - 6),
+                        (uint8_t)(150 + 60 * hurt));
+        m->spin = rnd() * 6.283f; m->rise = 0.06f + 0.03f * hurt;
+        if (hurt > 0.6f && rnd() < (wreck ? 0.3f : 0.15f)) {
+            part *c = spawn(SH_SPARKS, 2, B_ADD, q, 140, 35, 55, 255, 210, 140, 255);
+            c->spin = rnd() * 6.283f;
+        }
+    }
+}
+
+/* HEAT HAZE: hot air at a barrel that just fired an energy shot. A weapon
+ * firing fast (pulse guns) keeps one puff going rather than piling them up. */
+#define HEAT_PUFF_MS 450.0f
+static void heat_puff(const acr_gen1_battle *b, int owner, const float at[3]) {
+    float feet[3];
+    ac_feet(b, owner, feet);
+    const float off[3] = { at[0] - feet[0], at[1] - feet[1], at[2] - feet[2] };
+    int slot = -1;
+    for (int i = 0; i < FX_HEAT_PUFFS; ++i) {
+        if (!g_heat_puff[i].on) { if (slot < 0) slot = i; continue; }
+        const float *o = g_heat_puff[i].off;
+        const float d2 = (o[0] - off[0]) * (o[0] - off[0]) + (o[1] - off[1]) * (o[1] - off[1]) + (o[2] - off[2]) * (o[2] - off[2]);
+        if (g_heat_puff[i].owner == owner && d2 < 60.0f * 60.0f && g_heat_puff[i].age < 200.0f) {
+            memcpy(g_heat_puff[i].off, off, sizeof off);
+            g_heat_puff[i].age = 0.0f;
+            return;
+        }
+    }
+    if (slot < 0) {   /* full: take the oldest */
+        slot = 0;
+        for (int i = 1; i < FX_HEAT_PUFFS; ++i) if (g_heat_puff[i].age > g_heat_puff[slot].age) slot = i;
+    }
+    g_heat_puff[slot].on = 1;
+    g_heat_puff[slot].owner = (uint8_t)owner;
+    memcpy(g_heat_puff[slot].off, off, sizeof off);
+    g_heat_puff[slot].age = 0.0f;
+    g_heat_puff[slot].seed = rnd() * 6.283f;
 }
 
 void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
@@ -921,6 +1409,14 @@ void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
     domes_age(dt);
     ribbons_age(dt);
     for (int i = 0; i < FX_ILINES; ++i) if (g_iline[i].on && (g_iline[i].ms -= dt) <= 0) g_iline[i].on = 0;
+    wreck_smoke(dt);   /* our own missions' wrecks */
+    for (int i = 0; i < FX_HEAT_PUFFS; ++i)   /* HEAT HAZE at the barrels: rises and fades */
+        if (g_heat_puff[i].on) {
+            g_heat_puff[i].age += dt;
+            g_heat_puff[i].off[1] += dt * 0.12f;
+            if (g_heat_puff[i].age >= HEAT_PUFF_MS) g_heat_puff[i].on = 0;
+        }
+    wind_dust(b, dt);  /* and their blowing sand */
     for (int k = 0; k < acr_gen1_battle_fighters(b) && k < ACR_GEN1_MAX_FIGHTERS; ++k) {
         const acr_gen1_fighter *f = &b->f[k];
         if (g_iseq_ok && f->intercept_seq != g_iseq[k] && f->intercept_fired) {
@@ -1110,6 +1606,15 @@ void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
             const float back = s->missile ? 0.0f : 1.0f;
             for (int i = 0; i < 3; ++i) m[i] = p[i] - st[i] * back;
             muzzle(m, g_seen[k].energy, s->missile);
+            if (g_seen[k].energy && !s->missile && !s->wave && s->owner < acr_gen1_battle_fighters(b)) {
+                /* HEAT HAZE at the barrel: back down the shot's path by all
+                 * it has flown (a fast bolt can be a few steps out already
+                 * when first drawn) */
+                const float sl = sqrtf(st[0] * st[0] + st[1] * st[1] + st[2] * st[2]);
+                float o[3];
+                for (int i = 0; i < 3; ++i) o[i] = sl > 1e-4f ? p[i] - st[i] / sl * (float)s->travelled : m[i];
+                heat_puff(b, s->owner, o);
+            }
             memcpy(g_seen[k].trail, p, sizeof g_seen[k].trail);
             if (unseen) {
                 g_seen[k].travelled = s->travelled;
@@ -1148,7 +1653,7 @@ void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
              * branch, not taken while coasting before ignition or after
              * the fuel runs out, nor ever for WM-AT, flight kind 5). */
             if (!missile_burning(s) || s->flight.kind == 5) memcpy(g_seen[k].trail, p, sizeof g_seen[k].trail);
-            else if (!atlas_tex(RIBBON_SPRITE)) missile_trail(k, dt, 0);   /* no atlas: the old dot line */
+            else if (g_desert || !atlas_tex(RIBBON_SPRITE)) missile_trail(k, dt, 0);   /* desert: black smoke; no atlas: the old dot line */
             else if ((s->age & 1) == 0 && (int)s->age != prev_age) {
                 const float step[3] = { (float)s->vx / 64.0f, -(float)s->vy / 64.0f, (float)s->vz / 64.0f };
                 g_seen[k].ribbon = (int16_t)ribbon_add(g_seen[k].ribbon, s->serial, g_seen[k].trail, p, step,
@@ -1280,10 +1785,15 @@ void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
                 float feet[3];
                 rig_of(b, k, &r);
                 ac_feet(b, k, feet);
-                boost_ignite(&r, b->f[k].ac.state != ACR_GEN1_AIR, feet);
+                boost_ignite(&r, b->f[k].ac.state != ACR_GEN1_AIR, feet, k);
             }
             g_boost_ms[k] = on ? (g_boosting[k] ? g_boost_ms[k] + dt : 0.0f) : 0.0f;
+            g_heat[k] = on ? SDL_min(1.0f, g_heat[k] + dt / 150.0f) : SDL_max(0.0f, g_heat[k] - dt / 500.0f);
             g_boosting[k] = (uint8_t)on;
+            contrail(b, k, dt, on);   /* GRAPHICS > CONTRAILS */
+            ground_fx(b, k, dt, on);  /* GRAPHICS > LANDING DUST, BOOST DUST */
+            water_steps(b, k, on, dt);   /* GRAPHICS > WATER SPLASHES */
+            damage_smoke(b, k, dt);   /* GRAPHICS > DAMAGE SMOKE */
         }
         {   /* the beam follows the arm: lit on the slash, out once it drops */
             const int ms = b->f[k].swing;
@@ -1358,6 +1868,7 @@ void fx_update(const acr_gen1_battle *b, uint64_t now_ns) {
         q->age += dt;
         if (q->age >= q->life) { q->on = 0; continue; }
         if (q->age < 0) continue;
+        q->v[1] -= q->grav * dt;
         for (int c = 0; c < 3; ++c) q->p[c] += q->v[c] * dt;
         q->p[1] += q->rise * dt;
     }
@@ -1595,8 +2106,10 @@ static uint32_t shadow_tex(void) {
     g_shadow_tex = acr_render_texture(px, 32, 32, 0);
     return g_shadow_tex;
 }
+static int g_ac_shadows;   /* SHADOWS: AC SHAPE: main.c draws them with the models (demo_model_shadow_next) */
+void fx_set_ac_shadows(int on) { g_ac_shadows = on; }
 static void draw_shadows(const acr_gen1_battle *b) {
-    for (int k = 0; k < acr_gen1_battle_fighters(b); ++k) {
+    for (int k = 0; k < acr_gen1_battle_fighters(b) && !g_ac_shadows; ++k) {
         const acr_gen1_fighter *fi = &b->f[k];
         const acr_gen1_ac *ac = &fi->ac;
         const int32_t gx = ac->sx / 64, gz = ac->sz / 64, feet = ac->sy / 64;
@@ -1751,6 +2264,117 @@ static void domes_draw(void) {
 
 static void domes_age(float dt) {
     for (int i = 0; i < FX_DOMES; ++i) if (g_dome[i].on) g_dome[i].age += dt;
+}
+
+/* FLASH LIGHTS (SETTINGS > GRAPHICS, 2026-12-07; docs/GRAPHICS.md): the
+ * effects that light their surroundings on the disc, as points of light.
+ * The disc keeps up to 16 area lights a frame (0x8005B96C, list
+ * 0x801ADC70): muzzle lights (unit +0x150), the impact flash word's light
+ * colour (bits 10-12), timed shells in flight (strength +4, colour +9); its
+ * falloff and the lamp table (0x800A40A8) are not traced, so the reach and
+ * strength here are matched by eye from the flash's own size and colour.
+ * Taken from what is being drawn: hot glows, fireballs, flares, energy
+ * glows, fire and the explosion spheres. */
+static float light_base(const part *q, float rgb[3]) {
+    static const float warm[3] = { 1.0f, 0.75f, 0.5f }, fire[3] = { 1.0f, 0.6f, 0.3f };
+    const float *b = NULL;
+    switch (q->sheet) {
+    case SH_FLASH: b = warm; break;
+    case SH_BALL_GROW: case SH_BALL_FADE: case SH_FIRE: b = fire; break;
+    case SH_FLARE: case SH_GLOW: case SH_SPARKS: b = warm; break;
+    case SH_COUNT: {   /* atlas: the flash word's kinds (k_flash_kind) and the flares */
+        const int a = q->atlas_first;
+        if (a >= 8 && a <= 19) b = fire;
+        else if ((a >= 20 && a <= 31) || a == 35 || a == 36) b = warm;
+        else if (a == 37) { static const float blue[3] = { 0.45f, 0.6f, 1.0f }; b = blue; }
+        else if (a == 38) { static const float mag[3] = { 1.0f, 0.45f, 1.0f }; b = mag; }
+        break;
+    }
+    default: break;
+    }
+    if (!b) return 0;
+    for (int c = 0; c < 3; ++c) rgb[c] = b[c];
+    return 1;
+}
+
+int fx_lights(fx_light *out, int max) {
+    int n = 0;
+    float score[FX_LIGHTS_MAX];
+    if (max > FX_LIGHTS_MAX) max = FX_LIGHTS_MAX;
+    #define FX_PUT(L, S) do { \
+        int at_ = n < max ? n++ : -1; \
+        if (at_ < 0) { int lo_ = 0; for (int j_ = 1; j_ < max; ++j_) if (score[j_] < score[lo_]) lo_ = j_; \
+                       if (score[lo_] < (S)) at_ = lo_; } \
+        if (at_ >= 0) { out[at_] = (L); score[at_] = (S); } \
+    } while (0)
+    for (int i = 0; i < FX_PARTS; ++i) {
+        const part *q = &g_part[i];
+        if (!q->on || q->age < 0 || q->blend != B_ADD) continue;
+        float base[3];
+        if (!light_base(q, base)) continue;
+        const float t = q->life > 0 ? q->age / q->life : 1.0f;
+        const float k = q->hold ? 1.0f : 1.0f - t;
+        const float size = q->s0 + (q->s1 - q->s0) * t;
+        if (k <= 0.02f || size < 20.0f) continue;
+        float tint[3] = { q->r / 255.0f, q->g / 255.0f, q->b / 255.0f };
+        if (q->sheet == SH_COUNT && q->atlas_first < FX_ATLAS && g_atlas[q->atlas_first].ok) {
+            const atlas_ent *a = &g_atlas[q->atlas_first];
+            tint[0] *= ps1(a->r) / 255.0f; tint[1] *= ps1(a->g) / 255.0f; tint[2] *= ps1(a->b) / 255.0f;
+        }
+        fx_light l;
+        memcpy(l.p, q->p, sizeof l.p);
+        l.radius = SDL_clamp(size * 5.0f, 300.0f, 4000.0f);
+        const float s = k * q->a / 255.0f;
+        for (int c = 0; c < 3; ++c) l.rgb[c] = base[c] * (0.35f + 0.65f * tint[c]) * s;
+        FX_PUT(l, s * l.radius);
+    }
+    for (int i = 0; i < FX_DOMES; ++i) {
+        if (!g_dome[i].on || g_dome[i].age < 0) continue;
+        const dome_rec *r = &k_dome[g_dome[i].kind];
+        const float t = g_dome[i].age / FX_TICK_MS;
+        if (t >= r->life) continue;
+        const float rad = (r->start + r->growth * t + r->change * t * (t - 1.0f) * 0.5f) * 0.25f;
+        const float k = 1.0f - t / r->life;
+        fx_light l;
+        memcpy(l.p, g_dome[i].p, sizeof l.p);
+        l.radius = SDL_clamp(rad * 6.0f, 600.0f, 6000.0f);
+        if (g_dome[i].kind == 3) { l.rgb[0] = 0.45f * k; l.rgb[1] = 0.6f * k; l.rgb[2] = 1.0f * k; }
+        else { l.rgb[0] = 1.0f * k; l.rgb[1] = 0.6f * k; l.rgb[2] = 0.3f * k; }
+        FX_PUT(l, 2.0f * k * l.radius);
+    }
+    #undef FX_PUT
+    return n;
+}
+
+void fx_light_ac(acr_lighting *l, const float at[3], const fx_light *lights, int n) {
+    if (!l || n <= 0 || l->count >= ACR_LIGHTS_MAX) return;
+    float sum[3] = { 0, 0, 0 }, dir[3] = { 0, 0, 0 };
+    for (int i = 0; i < n; ++i) {
+        const fx_light *f = &lights[i];
+        const float d[3] = { at[0] - f->p[0], at[1] - f->p[1], at[2] - f->p[2] };
+        const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (dist >= f->radius) continue;
+        float w = 1.0f - dist / f->radius;
+        w *= w;
+        for (int c = 0; c < 3; ++c) sum[c] += f->rgb[c] * w;
+        const float s = w * (f->rgb[0] + f->rgb[1] + f->rgb[2]) / (dist > 1.0f ? dist : 1.0f);
+        for (int c = 0; c < 3; ++c) dir[c] += d[c] * s;   /* the way the light travels, to the AC */
+    }
+    if (sum[0] + sum[1] + sum[2] <= 0.01f) return;
+    const float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    acr_light_dir *o = &l->light[l->count++];
+    if (len > 0.0001f) {
+        o->dx = (int16_t)(dir[0] / len * 4096.0f); o->dy = (int16_t)(dir[1] / len * 4096.0f); o->dz = (int16_t)(dir[2] / len * 4096.0f);
+    } else {   /* inside the flash: from above */
+        o->dx = 0; o->dy = -4096; o->dz = 0;
+    }
+    /* 128 = full strength on a face turned to it (120: matched by eye, 2026-12-07, so a
+     * green AC turns warm but keeps its colour); a little wraps round as ambient */
+    const int ch[3] = { (int)(sum[0] * 120.0f), (int)(sum[1] * 120.0f), (int)(sum[2] * 120.0f) };
+    o->r = (uint8_t)SDL_clamp(ch[0], 0, 255); o->g = (uint8_t)SDL_clamp(ch[1], 0, 255); o->b = (uint8_t)SDL_clamp(ch[2], 0, 255);
+    l->ambient_r = (uint8_t)SDL_min(255, l->ambient_r + ch[0] / 5);
+    l->ambient_g = (uint8_t)SDL_min(255, l->ambient_g + ch[1] / 5);
+    l->ambient_b = (uint8_t)SDL_min(255, l->ambient_b + ch[2] / 5);
 }
 
 static void domes_reset(void) {
@@ -2018,6 +2642,112 @@ static int shot_has_model(int k, const acr_gen1_shot *s) {
     return mesh_of(shot_model(k, s, &scale), &n) != NULL;
 }
 
+/* GLOW (SETTINGS > GRAPHICS, 2026-12-07; docs/GRAPHICS.md): a soft halo
+ * added round each glowing effect, not on the disc. One white falloff
+ * texture of our own, tinted per halo, so it never depends on the
+ * disc's pictures; drawn last of the glows, one batch. Kept faint (at most
+ * about 40 % of the effect's colour) so shots and ACs stay easy to read. */
+static int g_glow;
+static uint32_t g_halo_tex;
+void fx_set_glow(int on) { g_glow = on; }
+static uint32_t halo_tex(void) {
+    if (g_halo_tex) return g_halo_tex;
+    static uint8_t px[64 * 64 * 4];
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) {
+            const float dx = (x + 0.5f - 32.0f) / 32.0f, dy = (y + 0.5f - 32.0f) / 32.0f;
+            float a = 1.0f - sqrtf(dx * dx + dy * dy);
+            a = a < 0.0f ? 0.0f : a * a;
+            uint8_t *o = &px[(y * 64 + x) * 4];
+            o[0] = o[1] = o[2] = 255; o[3] = (uint8_t)(255.0f * a);
+        }
+    g_halo_tex = acr_render_texture(px, 64, 64, 0);
+    return g_halo_tex;
+}
+static void halo(const float p[3], float size, const float right[3], const float up[3], float r, float g, float b) {
+    const float h = size * 0.5f;
+    const float c[4][3] = {
+        { p[0] - right[0] * h + up[0] * h, p[1] - right[1] * h + up[1] * h, p[2] - right[2] * h + up[2] * h },
+        { p[0] + right[0] * h + up[0] * h, p[1] + right[1] * h + up[1] * h, p[2] + right[2] * h + up[2] * h },
+        { p[0] + right[0] * h - up[0] * h, p[1] + right[1] * h - up[1] * h, p[2] + right[2] * h - up[2] * h },
+        { p[0] - right[0] * h - up[0] * h, p[1] - right[1] * h - up[1] * h, p[2] - right[2] * h - up[2] * h },
+    };
+    const float m = 255.0f;
+    quad(c, 0, 0, 1, 1, (uint8_t)SDL_clamp(r * m, 0, 255), (uint8_t)SDL_clamp(g * m, 0, 255),
+         (uint8_t)SDL_clamp(b * m, 0, 255), 255);
+}
+static void draw_halos(const acr_gen1_battle *b, const float right[3], const float up[3]) {
+    if (!g_glow) return;
+    const uint32_t tex = halo_tex();
+    g_n = 0;
+    fx_light l[FX_LIGHTS_MAX];
+    const int n = fx_lights(l, FX_LIGHTS_MAX);
+    for (int i = 0; i < n; ++i)   /* flashes, fireballs, flares, explosions */
+        halo(l[i].p, l[i].radius * 0.4f, right, up, l[i].rgb[0] * 0.4f, l[i].rgb[1] * 0.4f, l[i].rgb[2] * 0.4f);
+    for (int k = 0; k < ACR_GEN1_MAX_SHOTS; ++k) {   /* shots in flight: energy shots and glowing blobs */
+        const acr_gen1_shot *sh = &b->shot[k];
+        if (!sh->active || sh->missile || !g_seen[k].on) continue;
+        const fx_look *fl = g_seen[k].fl;
+        const look *lk = g_seen[k].look;
+        float rgb[3], w;
+        if (fl && fl->family >= 0) {   /* the disc's look: energy streaks and billboards */
+            if (fl->family != FX_FAM_ENERGY && fl->family != FX_FAM_BILLBOARD) continue;
+            const int tinted = fl->tint[0] | fl->tint[1] | fl->tint[2];
+            const atlas_ent *a = fl->sprite < FX_ATLAS ? &g_atlas[fl->sprite] : NULL;
+            for (int c = 0; c < 3; ++c) rgb[c] = (tinted ? ps1(fl->tint[c]) : a && a->ok ? ps1((&a->r)[c]) : 200) / 255.0f;
+            w = fl->width > 0 ? (float)fl->width : 26.0f;
+        } else if (lk && (g_seen[k].energy || lk->look == LOOK_ENERGY || lk->look == LOOK_BLOB)) {
+            rgb[0] = lk->r / 255.0f; rgb[1] = lk->g / 255.0f; rgb[2] = lk->b / 255.0f;
+            w = lk->width > 0 ? lk->width : 26.0f;
+        } else continue;
+        float p[3];
+        shot_pos(sh, p);
+        const float size = SDL_clamp(w * 7.0f, 120.0f, 600.0f);
+        halo(p, size, right, up, rgb[0] * 0.3f, rgb[1] * 0.3f, rgb[2] * 0.3f);
+        /* Laser and beam bolts (energy streaks, 2026-12-07): the glow runs
+         * down the streak too, smaller and fainter toward its tail. */
+        if (fl && fl->family == FX_FAM_ENERGY) {
+            float len = (float)(fl->trail ? fl->trail : 1) * g_seen[k].tick_speed;
+            if ((float)sh->travelled < len) len = (float)sh->travelled;
+            const float *d = g_seen[k].dir;
+            for (int i = 1; i <= 3 && len > size * 0.25f; ++i) {
+                const float t = (float)i / 3.0f, q[3] = { p[0] - d[0] * len * t, p[1] - d[1] * len * t, p[2] - d[2] * len * t };
+                const float c = 0.24f * (1.0f - t * 0.6f);
+                halo(q, size * (1.0f - t * 0.35f), right, up, rgb[0] * c, rgb[1] * c, rgb[2] * c);
+            }
+        }
+    }
+    /* Laser blades (2026-12-07): a steady glow along the lit beam, in the
+     * blade's colour. Not strobed with the beam, so it reads as one soft
+     * light on a CRT rather than a flicker. */
+    for (int k = 0; k < acr_gen1_battle_fighters(b); ++k) {
+        const acr_gen1_fighter *f = &b->f[k];
+        const float g = f->ap > 0 && has_blade(f) ? blade_glow_k(k, f->swing) : 0.0f;
+        if (g <= 0.0f) continue;
+        fx_rig r;
+        rig_of(b, k, &r);
+        if (!r.blade_ok) continue;
+        float base[3], end[3];
+        blade_line(b, k, &r, base, end);
+        uint8_t bc[3];
+        rig_colour(r.beam, 130, 195, 255, bc);
+        const float c = 0.22f * g / 255.0f;
+        for (int i = 0; i <= 4; ++i) {
+            const float t = (float)i / 4.0f, q[3] = { base[0] + (end[0] - base[0]) * t, base[1] + (end[1] - base[1]) * t,
+                                                     base[2] + (end[2] - base[2]) * t };
+            halo(q, 150.0f, right, up, bc[0] * c, bc[1] * c, bc[2] * c);
+        }
+    }
+    for (int k = 0; k < ACR_GEN1_MAX_FIGHTERS; ++k) {   /* boost flames */
+        if (!g_boosting[k] || !g_rig_ok[k]) continue;
+        const fx_rig *r = &g_rig[k];
+        for (int q = 0; q < r->nozzles && q < 4; ++q)
+            halo(r->nozzle[q], 130.0f, right, up, r->flame[0] / 255.0f * 0.16f, r->flame[1] / 255.0f * 0.16f,
+                 r->flame[2] / 255.0f * 0.16f);
+    }
+    flush_tex(tex, B_ADD);
+}
+
 void fx_draw(const acr_gen1_battle *b, const float eye[3], const float fwd[3]) {
     draw_shadows(b);
     float f[3] = { fwd[0], fwd[1], fwd[2] }, right[3], up[3];
@@ -2271,6 +3001,7 @@ void fx_draw(const acr_gen1_battle *b, const float eye[3], const float fwd[3]) {
         flush_tex(g_tc[g_atlas[35].tex].tex, B_ADD);
     }
 
+    draw_contrails(eye);   /* GRAPHICS > CONTRAILS (same sheet and blend as the beam below) */
     /* The blade: a light beam out of the hand along the forearm, its core
      * white, with a fading sheet over the last ~0.1 s of the slash. */
     for (int k = 0; k < acr_gen1_battle_fighters(b); ++k) {
@@ -2319,4 +3050,53 @@ void fx_draw(const acr_gen1_battle *b, const float eye[3], const float fwd[3]) {
         billboard(r.blade_tip, 46.0f * flick, 0, right, up, SH_GLOW, all, bw[0], bw[1], bw[2], (uint8_t)(230 * g));
     }
     flush(SH_GLOW, B_ADD);
+    draw_halos(b, right, up);   /* GLOW: ON */
+}
+
+/* HEAT HAZE (SETTINGS > GRAPHICS, 2026-12-08; docs/GRAPHICS.md). Not on
+ * the disc. Per AC boosting: a spot just behind each nozzle, in the
+ * plume's way (back and a little down, as the flames go), and one larger,
+ * fainter spot further back where the nozzles' air meets. Per energy shot
+ * fired: a spot at the barrel that grows, rises and fades. */
+int fx_haze(const acr_gen1_battle *b, acr_haze *out, int max) {
+    int n = 0;
+    const int nf = acr_gen1_battle_fighters(b);
+    for (int k = 0; k < nf && k < ACR_GEN1_MAX_FIGHTERS && n < max; ++k) {
+        const float heat = g_heat[k];
+        if (heat <= 0.0f || !g_rig_ok[k]) continue;
+        const fx_rig *r = &g_rig[k];
+        if (r->nozzles <= 0) continue;
+        float d[3] = { r->back[0], -0.35f, r->back[2] };
+        norm(d);
+        const float lit = g_boosting[k] && g_boost_ms[k] < 120.0f ? 1.0f + 0.4f * (1.0f - g_boost_ms[k] / 120.0f) : 1.0f;
+        float mid[3] = { 0, 0, 0 };
+        for (int q = 0; q < r->nozzles && q < 4; ++q) {
+            for (int c = 0; c < 3; ++c) mid[c] += r->nozzle[q][c] / (float)SDL_min(r->nozzles, 4);
+            if (n >= max) break;
+            acr_haze *h = &out[n++];
+            for (int c = 0; c < 3; ++c) h->p[c] = r->nozzle[q][c] + d[c] * 55.0f;
+            h->radius = 70.0f * lit;
+            h->strength = heat;
+            h->seed = (float)(k * 4 + q) * 1.37f;
+        }
+        if (n < max) {
+            acr_haze *h = &out[n++];
+            for (int c = 0; c < 3; ++c) h->p[c] = mid[c] + d[c] * 150.0f;
+            h->radius = 100.0f;
+            h->strength = heat * 0.45f;
+            h->seed = (float)k * 2.9f + 0.7f;
+        }
+    }
+    for (int i = 0; i < FX_HEAT_PUFFS && n < max; ++i) {
+        if (!g_heat_puff[i].on || g_heat_puff[i].owner >= nf) continue;
+        const float t = g_heat_puff[i].age / HEAT_PUFF_MS;
+        float feet[3];
+        ac_feet(b, g_heat_puff[i].owner, feet);
+        acr_haze *h = &out[n++];
+        for (int c = 0; c < 3; ++c) h->p[c] = feet[c] + g_heat_puff[i].off[c];
+        h->radius = 40.0f + 35.0f * t;
+        h->strength = (1.0f - t) * (1.0f - t);
+        h->seed = g_heat_puff[i].seed;
+    }
+    return n;
 }

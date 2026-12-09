@@ -300,7 +300,7 @@ static int write_visual(const char *dir, const chunk *tmd, const area *ar, unsig
 #define LIGHT_SETS     32u
 #define LIGHT_SET_SIZE 44u
 
-typedef struct light_set { int16_t llm[9], lcm[9]; uint8_t bk[3]; } light_set;
+typedef struct light_set { int16_t llm[9], lcm[9]; uint8_t bk[3]; uint16_t fog; } light_set;
 
 /* FDAT 205's chunk 7 (Master of Arena; Project Phantasma's common block is
  * its FDAT 200, same layout, its own sets); 0 if it can't be read (stages
@@ -321,6 +321,7 @@ static unsigned read_light_sets_in(const char *unpacked_dir, unsigned fdat, ligh
                 const uint8_t *r = d + o + 4 + i * LIGHT_SET_SIZE;
                 for (int k = 0; k < 9; ++k) { out[i].llm[k] = s16(r + 2 * k); out[i].lcm[k] = s16(r + 0x14 + 2 * k); }
                 for (int k = 0; k < 3; ++k) out[i].bk[k] = r[0x26 + k];
+                out[i].fog = u16(r + 0x2A);
             }
             got = LIGHT_SETS;
         }
@@ -361,6 +362,41 @@ void acr_moa_light_face(const int16_t llm[9], const int16_t lcm[9], const uint8_
         const int32_t v = (int32_t)((((int64_t)0x40 << 4) * i >> 12) >> 4);
         out[c] = (uint8_t)(v > 255 ? 255 : v);
     }
+}
+
+/* lights.txt (imports from 2026-12-07 on): the light sets the stage's areas
+ * use, for the models standing in them. The AC draw (0x80062C00) lights an
+ * AC with its area's set (SetColorMatrix, SetBackColor, light matrix = the
+ * set's own x the AC's rotation; ACG1PLUS renderer.md), so the engine can
+ * light an AC as the stage around it is lit (SETTINGS > GRAPHICS > AC
+ * LIGHTING). Game axes (x not mirrored, y down), world units:
+ *
+ *   set <n> <light matrix: 9, a light a row, 4096 = 1> <colour matrix: 9> <back r g b> <fog>
+ *   area <minx> <miny> <minz> <maxx> <maxy> <maxz> <set>                     */
+static int write_lights(const char *dir, const area *ar, unsigned areas, const light_set *lights) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/lights.txt", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    fprintf(f, "# Master of Arena stage light sets (FDAT 205 chunk 7) and the set each area uses\n"
+               "# (area record +0x28). Game axes (x not mirrored, y down), world units.\n"
+               "# set: light matrix (a light a row, 4096 = 1), colour matrix, back colour, fog value.\n");
+    uint8_t used[LIGHT_SETS] = { 0 };
+    for (unsigned a = 0; a < areas; ++a)
+        if (ar[a].light < LIGHT_SETS) used[ar[a].light] = 1;
+    for (unsigned i = 0; i < LIGHT_SETS; ++i) {
+        if (!used[i]) continue;
+        const light_set *l = &lights[i];
+        fprintf(f, "set %u", i);
+        for (int k = 0; k < 9; ++k) fprintf(f, " %d", l->llm[k]);
+        for (int k = 0; k < 9; ++k) fprintf(f, " %d", l->lcm[k]);
+        fprintf(f, " %u %u %u %u\n", l->bk[0], l->bk[1], l->bk[2], l->fog);
+    }
+    for (unsigned a = 0; a < areas; ++a)
+        if (ar[a].light < LIGHT_SETS)
+            fprintf(f, "area %d %d %d %d %d %d %u\n", ar[a].min[0], ar[a].min[1], ar[a].min[2], ar[a].max[0],
+                    ar[a].max[1], ar[a].max[2], ar[a].light);
+    return fclose(f) == 0;
 }
 
 /* ---- the textured models (chunk 1) and their textures (RTIM <stage>) ----
@@ -1029,7 +1065,9 @@ static int write_points(const char *dir, const chunk *cls, const chunk *pts) {
  *        <speed> <distance> <b6> <b7> <b8> <b9> <b10> <b11> <partners> <area>...
  *
  * Game axes (x not mirrored, y down), world units. */
-static int write_gimmicks(const char *dir, const chunk *c8, const uint8_t *code, size_t code_n) {
+static int write_gimmicks(const char *dir, const chunk *c8, const uint8_t *code, size_t code_n, unsigned base_areas,
+                          area *wreck, unsigned *nwreck, unsigned max_wreck) {
+    *nwreck = 0;
     char path[1200];
     snprintf(path, sizeof path, "%s/gimmicks.txt", dir);
     FILE *f = fopen(path, "w");
@@ -1039,7 +1077,9 @@ static int write_gimmicks(const char *dir, const chunk *c8, const uint8_t *code,
                "#      <locked radio> <axis> <open sound> <close sound> <stays open> <opens near>\n"
                "#      <partners> <partner areas...>  (game axes, y down)\n"
                "# breakable <area> <game area> <cx> <cy> <cz> <size xz> <size y> <hp> <event kind> <event a> <event b>\n"
-               "#      <box top y> <box bottom y> <event c> <event d>\n"
+               "#      <box top y> <box bottom y> <event c> <event d> <wreck area>\n"
+               "#      (wreck area: the area that takes its place when it breaks, -1 none or a wreck of the same\n"
+               "#      model; the importer adds it after the map's own areas, kept out of sight until then)\n"
                "#      (its stored event, run when it breaks: kind 1 unlocks a doors from game area b and shows\n"
                "#      line c; 9 calls the mission's hook with b; 10 shows c and sends command d to a areas from b)\n"
                "# lift <area> <game area> <cx> <cy> <cz> <size xz> <size y> <speed> <y a> <y b> <way> <x a> <z a>\n"
@@ -1106,11 +1146,31 @@ static int write_gimmicks(const char *dir, const chunk *c8, const uint8_t *code,
                     const unsigned kind = g[6];
                     const int known = kind <= 1 || kind == 9 || kind == 10;
                     const int areas = kind == 1 || kind == 10;
-                    if (sends && words >= 5 && known && u16(g) != 0xFFFFu && (!areas || u16(g + 8) < AREAS))
-                        fprintf(f, "breakable %d %u %d %d %d %d %d %u %u %u %u %d %d %u %u\n", compact[i], i, s16(r + 0x10),
+                    if (sends && words >= 5 && known && u16(g) != 0xFFFFu && (!areas || u16(g + 8) < AREAS)) {
+                        /* Its wreck (the breaking routine 0x800A2A30, m4 / m11 / m1): data +0x10, if
+                         * not 0, is the model the area becomes, in the box data +0x14..+0x23 (min x y z,
+                         * pad, max x y z, pad, as the record's own +0 / +8); its centre and turn stay. */
+                        int wa = -1;
+                        /* Map 1's hull pieces become the same model in the same box: nothing to swap
+                         * (and the hull rides its ship), so only a different model gets a wreck area. */
+                        if (words >= 18 && s16(g + 0x10) > 0 && s16(g + 0x10) != s16(r + 0x1E) && *nwreck < max_wreck) {
+                            area *w = &wreck[*nwreck];
+                            for (int k = 0; k < 3; ++k) {
+                                w->min[k] = s16(g + 0x14 + 2 * k);
+                                w->max[k] = s16(g + 0x1C + 2 * k);
+                                w->centre[k] = s16(r + 0x10 + 2 * k);
+                            }
+                            w->quarter = (uint8_t)((u16(r + 0x16) >> 10) & 3);
+                            w->model = s16(g + 0x10);
+                            w->light = r[0x28];
+                            w->edge = 0;
+                            wa = (int)(base_areas + (*nwreck)++);
+                        }
+                        fprintf(f, "breakable %d %u %d %d %d %d %d %u %u %u %u %d %d %u %u %d\n", compact[i], i, s16(r + 0x10),
                                 s16(r + 0x12), s16(r + 0x14), sz0 > sx0 ? sz0 : sx0, sy0, u16(g), kind, g[7],
                                 kind ? u16(g + 8) : 0u, s16(r + 0x1A), s16(r + 0x22), words >= 6 ? g[10] : 0u,
-                                words >= 6 ? g[11] : 0u);
+                                words >= 6 ? g[11] : 0u, wa);
+                    }
                 }
             }
             continue;
@@ -1169,11 +1229,14 @@ static int write_gimmicks(const char *dir, const chunk *c8, const uint8_t *code,
  * Phantasma's mission maps lack Master of Arena's first chunk (an 80-byte
  * header): `pp` adds an empty one so the chunks line up (2026-11-27).
  * Returns 1 written, 0 failed (err set), -1 not there. */
+/* pp: 0 Master of Arena, 1 Project Phantasma, 2 Armored Core (AC1, 2026-12-08: its mission
+ * maps are FDAT 2s+1 in Phantasma's layout, textures RTIM s; no arena code, so no
+ * out-of-area boxes are read for them). */
 static int export_one(const char *unpacked_dir, unsigned s, unsigned id, int pp, const char *out_dir,
                       const light_set *lights, unsigned nlights, char *err, size_t err_size) {
     static area ar[AREAS];
     char path[1200];
-    snprintf(path, sizeof path, "%s/GG/COM/FDAT/%03u.bin", unpacked_dir, s * 5 + 4);
+    snprintf(path, sizeof path, "%s/GG/COM/FDAT/%03u.bin", unpacked_dir, pp == 2 ? s * 2 + 1 : s * 5 + 4);
     size_t size = 0;
     uint8_t *d = read_all(path, &size);
     if (!d) return -1;
@@ -1195,7 +1258,7 @@ static int export_one(const char *unpacked_dir, unsigned s, unsigned id, int pp,
     uint32_t faces = 0, polys = 0, tfaces = 0, textures = 0;
     oa_box oa[8];
     unsigned noa = 0;
-    {
+    if (pp != 2) {
         char cpath[1200];
         snprintf(cpath, sizeof cpath, "%s/GG/COM/FDAT/%03u.bin", unpacked_dir, s * 5 + 2);
         size_t cn = 0;
@@ -1218,22 +1281,81 @@ static int export_one(const char *unpacked_dir, unsigned s, unsigned id, int pp,
             free(code);
         }
     }
-    if (!make_dir(dir) || !write_visual(dir, &ch[4], ar, areas, &faces) ||
-        !write_textured(dir, "visual", unpacked_dir, s, &ch[1], ar, areas, nlights ? lights : NULL, &tfaces,
+    /* Mission maps: the moving parts first, so the breakables' wrecks join the areas
+     * (after the map's own, which keep their numbers) and get drawn and solid. */
+    unsigned all = areas;
+    if (s < 20 && !pp) {
+        char cpath[1200];
+        snprintf(cpath, sizeof cpath, "%s/GG/COM/FDAT/%03u.bin", unpacked_dir, s * 5);
+        size_t cn = 0;
+        uint8_t *code = read_all(cpath, &cn);
+        unsigned nw = 0;
+        const int ok = make_dir(dir) && write_gimmicks(dir, &ch[8], code, cn, areas, ar + areas, &nw, AREAS - areas);
+        free(code);
+        if (!ok) {
+            free(d);
+            set_err(err, err_size, "cannot write the stage files in", dir);
+            return 0;
+        }
+        all = areas + nw;
+    }
+    if (!make_dir(dir) || !write_visual(dir, &ch[4], ar, all, &faces) ||
+        !write_textured(dir, "visual", unpacked_dir, s, &ch[1], ar, all, nlights ? lights : NULL, &tfaces,
                         &textures) ||
-        !write_collision(dir, &ch[7], ar, areas, &polys) ||
-        !write_collision_game(dir, &ch[7], ar, areas) ||
+        !write_collision(dir, &ch[7], ar, all, &polys) ||
+        !write_collision_game(dir, &ch[7], ar, all) ||
+        (nlights && !write_lights(dir, ar, areas, lights)) ||
         !write_toml(dir, id, &ch[13], ar, areas, tfaces ? tfaces : faces, polys, oa, noa)) {
         free(d);
         set_err(err, err_size, "cannot write the stage files in", dir);
         return 0;
+    }
+    if (s < 20 && !pp) {
+        /* MoA's extra chunk (in front): models for model-table slots 72 + n, the
+         * mission's own effects (m4: the meteorite 72 and its debris 73 / 75, which
+         * only the intro film draws; m2: 72-74). Each model at the origin, unturned:
+         * "o areaN-..." is slot 72 + N. Maps without any get no extra.obj. */
+        area ex[32];
+        unsigned nex = 0;
+        if (ch[0].n >= 8) {
+            const unsigned count = u16(ch[0].p);
+            size_t o = 4;
+            for (unsigned k = 0; k < count && k < 32; ++k) {
+                if (o + 4 > ch[0].n) break;
+                const uint32_t n = u32(ch[0].p + o);
+                if (n < 4 || o + n > ch[0].n) break;
+                memset(&ex[k], 0, sizeof ex[k]);
+                ex[k].model = (int16_t)k;
+                nex = k + 1;
+                o += n;
+            }
+        }
+        uint32_t ef = 0, et = 0;
+        char path2[1300];
+        snprintf(path2, sizeof path2, "%s/extra.obj", dir);
+        remove(path2);
+        if (!nex) {
+            snprintf(path2, sizeof path2, "%s/extra.mtl", dir);
+            remove(path2);
+            snprintf(path2, sizeof path2, "%s/extra.obj", dir);
+        }
+        if (nex && !write_textured(dir, "extra", unpacked_dir, s, &ch[0], ex, nex, NULL, &ef, &et)) {
+            free(d);
+            set_err(err, err_size, "cannot write the extra models in", dir);
+            return 0;
+        }
+        if (!ef) {                             /* none drawn: no extra.obj / extra.mtl left behind */
+            remove(path2);
+            snprintf(path2, sizeof path2, "%s/extra.mtl", dir);
+            remove(path2);
+        }
     }
     if (s < 20 && !pp) {   /* mission maps: their code is FDAT 5s+0 */
         char cpath[1200];
         snprintf(cpath, sizeof cpath, "%s/GG/COM/FDAT/%03u.bin", unpacked_dir, s * 5);
         size_t cn = 0;
         uint8_t *code = read_all(cpath, &cn);
-        const int ok = write_gimmicks(dir, &ch[8], code, cn) && write_sections(dir, &ch[8]) && write_points(dir, &ch[9], &ch[10]);
+        const int ok = write_sections(dir, &ch[8]) && write_points(dir, &ch[9], &ch[10]);
         free(code);
         if (!ok) {
             free(d);
@@ -1331,6 +1453,20 @@ unsigned acr_moa_vram_texel(const acr_moa_vram *v, unsigned tpage, unsigned clut
 int acr_moa_vram_write_page(const char *path, const acr_moa_vram *v, unsigned tpage, unsigned clut) {
     const tex_key k = { (uint16_t)(tpage & 0x1FF), (uint16_t)clut, 0 };
     return write_page(path, v, k);
+}
+
+int acr_export_ac1_mission_stages(const char *ac1_unpacked_dir, const char *moa_unpacked_dir, const char *out_dir,
+                                  uint32_t *stages, char *err, size_t err_size) {
+    *stages = 0;
+    static light_set lights[LIGHT_SETS];
+    const unsigned nlights = read_light_sets(moa_unpacked_dir, lights);   /* as Phantasma's mission maps */
+    for (unsigned m = 1; m <= ACR_AC1_STAGE_LAST_SLOT; ++m) {
+        if (!acr_ac1_slot_has_map(m)) continue;
+        const int r = export_one(ac1_unpacked_dir, m, ACR_AC1_STAGE_BASE + m, 2, out_dir, lights, nlights, err, err_size);
+        if (!r) return 0;
+        if (r > 0) ++*stages;
+    }
+    return 1;
 }
 
 int acr_export_pp_fight_stages(const char *pp_unpacked_dir, const char *out_dir, uint32_t *stages,

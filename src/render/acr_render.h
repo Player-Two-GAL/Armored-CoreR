@@ -42,23 +42,44 @@ void acr_render_lines(const acr_vtx *v, int count);
  * 128 shows the texel as it is (texel x colour / 128, up to twice as
  * bright); see-through texels (alpha 0) are skipped. ACR_MESH_SEMI blends
  * without writing depth (draw these after the solid ones). */
-enum { ACR_MESH_PS1_TEXEL = 1, ACR_MESH_SEMI = 2, ACR_MESH_OVERLAY = 4, ACR_MESH_ADD = 8 };
+enum { ACR_MESH_PS1_TEXEL = 1, ACR_MESH_SEMI = 2, ACR_MESH_OVERLAY = 4, ACR_MESH_ADD = 8, ACR_MESH_SHADOW = 16 };
 /* ACR_MESH_OVERLAY: faces lying on top of others in the same plane (a
  * model's second layer, which the PS1 simply drew later) are pulled toward
  * the eye in depth so they always show over the face below instead of
  * flickering through it.
  * ACR_MESH_ADD: the PS1's additive blend (screen + colour x alpha) for
  * glows, fire and sparks; no depth writes and no fog (fog would add the
- * fog colour where the sprite is see-through). */
+ * fog colour where the sprite is see-through).
+ * ACR_MESH_SHADOW (2026-12-07, SETTINGS > GRAPHICS > SHADOWS): a model
+ * flattened onto the floor, see-through by its alpha; it writes depth and
+ * tests LESS, so where its faces overlap a pixel is darkened only once. */
 void acr_render_mesh(const acr_vtx *v, int count, uint32_t texture, int flags);
 /* The stage's sky: textured faces drawn PS1-style around the eye (moved
  * with it), behind everything else (no depth, no fog). Call right after
  * acr_render_view3d, before the stage. */
 void acr_render_sky(const acr_vtx *v, int count, uint32_t texture, const float eye[3]);
 
+/* HEAT HAZE (2026-12-08, SETTINGS > GRAPHICS; docs/GRAPHICS.md): the
+ * picture shimmers round each spot (world, y up) as if seen through hot
+ * air. Call inside the 3D view, after everything in it is drawn and
+ * before the HUD (so the HUD is never bent). The back end copies only the
+ * screen box round the spots (one copy a frame) and draws it back over a
+ * small wavy grid per spot, faded out at the edge; the bend is at most
+ * about 2.5 pixels at 480 lines, scaled with the view's height. Spots
+ * behind something solid are hidden by it (depth tested at the spot).
+ * strength 0..1; seed keeps neighbouring spots from waving in step. Up to
+ * ACR_HAZE_MAX spots; time_s a running clock in seconds. */
+#define ACR_HAZE_MAX 24
+typedef struct acr_haze { float p[3], radius, strength, seed; } acr_haze;
+void acr_render_haze(const acr_haze *spots, int count, float time_s);
+
 /* HUD over a pixel rectangle; returns the HUD grid width for that rectangle
  * (the height is always 480). */
 float acr_render_hud(int x, int y, int w, int h);
+/* Everything drawn on the HUD from here on see-through by f (0 hidden .. 1
+ * as drawn), until the next acr_render_hud / acr_render_view3d /
+ * acr_render_begin, which put it back to 1 (the fight intro's HUD fade-in). */
+void  acr_hud_fade(float f);
 void  acr_hud_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int filled);
 void  acr_hud_line(float x0, float y0, float x1, float y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 /* A line in the PS1's additive blend (screen + colour), `width` HUD units
@@ -81,8 +102,22 @@ void  acr_hud_sprite_turned(uint32_t texture, int tex_w, int tex_h, float u, flo
                             int blend, int turns);
 
 /* Textures: RGBA8 pixels. `nearest` 1 keeps the sharp PS1 look; 2 is that
- * up close with mipmaps further off (no shimmer in the distance). */
+ * up close with mipmaps further off (no shimmer in the distance); 3 is 2
+ * repeating (GL_REPEAT; power-of-two sizes only, for GLES 2). */
 uint32_t acr_render_texture(const uint8_t *rgba, int w, int h, int nearest);
+
+/* 3D RESOLUTION (2026-12-07): acr_render_view3d_scaled draws like
+ * acr_render_view3d, but when max_h (acr_render_set_scale; 0 = off) is
+ * smaller than the view's height, into a picture max_h pixels high that is
+ * stretched over the view once the 3D is done (at the next acr_render_hud,
+ * view3d, begin, read, pane save or acr_render_flush). For the big views
+ * only (a fight, the hangar): the picture starts as acr_render_begin's
+ * colour, so whatever was drawn under the view first is covered. Without
+ * framebuffer support in the driver it is plain acr_render_view3d. Call
+ * acr_render_flush before showing the frame. */
+void acr_render_set_scale(int max_h);
+void acr_render_view3d_scaled(int x, int y, int w, int h, const float proj[16], const float view[16], const acr_fog *fog);
+void acr_render_flush(void);
 
 /* Read the frame back (RGBA, bottom row first), for tests and screenshots. */
 void acr_render_read(int w, int h, uint8_t *rgba);

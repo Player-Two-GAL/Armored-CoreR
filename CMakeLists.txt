@@ -53,11 +53,13 @@ add_library(acr_gen1 STATIC
     src/gen1/acr_gen1_rank.c
     src/gen1/acr_gen1_match.c
     src/gen1/acr_gen1_mspec.c
+    src/gen1/acr_gen1_custom.c
     src/gen1/acr_gen1_eac.c
     ${CMAKE_CURRENT_BINARY_DIR}/acr_gen1_mspec_data.c)
 target_include_directories(acr_gen1 PUBLIC src/gen1)
 # The mission specs (data/missions/): built into the program.
-file(GLOB_RECURSE ACR_MISSION_SPECS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/missions/*.json)
+file(GLOB_RECURSE ACR_MISSION_SPECS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/missions/*.json
+     ${CMAKE_CURRENT_SOURCE_DIR}/data/missions/*.toml)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/acr_gen1_mspec_data.c
     COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_CURRENT_SOURCE_DIR}/data/missions
@@ -107,6 +109,8 @@ add_library(acr_import_lib STATIC
     tools/acr_import/acr_motion_moa.c
     tools/acr_import/acr_models_moa.c
     tools/acr_import/acr_models_ac2.c
+    tools/acr_import/acr_stages_ac2.c
+    tools/acr_import/acr_arena_ac2.c
     tools/acr_import/acr_stages_moa.c
     tools/acr_import/acr_units_moa.c
     tools/acr_import/acr_enemy_ac_moa.c
@@ -141,6 +145,12 @@ if(NOT MSVC)
     target_link_libraries(test_hud_look PRIVATE m)
 endif()
 add_test(NAME hud_look COMMAND test_hud_look)
+add_executable(test_mouse_aim tests/test_mouse_aim.c src/platform/sdl3/mouse_aim.c)
+target_include_directories(test_mouse_aim PRIVATE src/platform/sdl3)
+if(NOT MSVC)
+    target_link_libraries(test_mouse_aim PRIVATE m)
+endif()
+add_test(NAME mouse_aim COMMAND test_mouse_aim)
 add_executable(test_gen1 tests/test_gen1.c)
 target_link_libraries(test_gen1 PRIVATE acr_gen1)
 add_test(NAME gen1 COMMAND test_gen1)
@@ -148,11 +158,23 @@ add_executable(test_gen2_move tests/test_gen2_move.c)
 target_link_libraries(test_gen2_move PRIVATE acr_gen2)
 add_test(NAME gen2_move COMMAND test_gen2_move)
 # Gen 2 body in the Gen 1 battle (units, axes, stage).
-add_library(acr_gen2_link STATIC src/gen2/acr_gen2_link.c)
+add_library(acr_gen2_link STATIC src/gen2/acr_gen2_link.c src/gen2/acr_gen2_body.c src/gen2/acr_gen2_acfile.c
+            src/gen2/acr_gen2_fcs.c)
 target_link_libraries(acr_gen2_link PUBLIC acr_gen2 acr_gen1)
 add_executable(test_gen2_link tests/test_gen2_link.c)
 target_link_libraries(test_gen2_link PRIVATE acr_gen2_link)
 add_test(NAME gen2_link COMMAND test_gen2_link)
+add_executable(test_gen2_acfile tests/test_gen2_acfile.c)
+target_link_libraries(test_gen2_acfile PRIVATE acr_gen2_link)
+add_test(NAME gen2_acfile COMMAND test_gen2_acfile ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gen2)
+# [Gen2] AC2's FCS (lock range, box, lock time) on a Gen 2 opponent's weapons.
+add_executable(test_gen2_fcs tests/test_gen2_fcs.c)
+target_link_libraries(test_gen2_fcs PRIVATE acr_gen2_link)
+add_test(NAME gen2_fcs COMMAND test_gen2_fcs)
+# [Gen2] The AC2 arena roster reader (roadmap step 3), on made-up records.
+add_executable(test_gen2_arena tests/test_gen2_arena.c)
+target_link_libraries(test_gen2_arena PRIVATE acr_import_lib)
+add_test(NAME gen2_arena COMMAND test_gen2_arena)
 add_executable(test_gen1_fit tests/test_gen1_fit.c)
 target_link_libraries(test_gen1_fit PRIVATE acr_gen1)
 add_test(NAME gen1_fit COMMAND test_gen1_fit)
@@ -343,9 +365,9 @@ if(ACR_BUILD_GAME)
     FetchContent_MakeAvailable(SDL3)
     set(ACR_GAME_SOURCES src/platform/sdl3/main.c src/platform/sdl3/demo_data.c src/platform/sdl3/demo_model.c
                    src/platform/sdl3/demo_stage.c src/platform/sdl3/demo_units.c src/platform/sdl3/gen2_ac.c src/platform/sdl3/garage.c src/platform/sdl3/hangar_scene.c src/platform/sdl3/hangar3d.c src/platform/sdl3/rogue.c src/platform/sdl3/arena.c
-                   src/platform/sdl3/ranker.c src/platform/sdl3/controls.c
-                   src/platform/sdl3/settings.c src/platform/sdl3/update.c src/platform/sdl3/pref_path.c src/platform/sdl3/save_loc.c
-                   src/platform/sdl3/battle_hud.c src/platform/sdl3/battle_warn.c src/platform/sdl3/hud_look.c src/platform/sdl3/net_link.c
+                   src/platform/sdl3/ranker.c src/platform/sdl3/controls.c src/platform/sdl3/mouse_aim.c
+                   src/platform/sdl3/settings.c src/platform/sdl3/update.c src/platform/sdl3/pref_path.c src/platform/sdl3/save_loc.c src/platform/sdl3/split_android.c
+                   src/platform/sdl3/battle_hud.c src/platform/sdl3/battle_warn.c src/platform/sdl3/hud_look.c src/platform/sdl3/fight_intro.c src/platform/sdl3/mission_intro.c src/platform/sdl3/net_link.c
                    src/platform/sdl3/net_menu.c src/platform/sdl3/net_brief_ui.c src/platform/sdl3/net_relay.c src/platform/sdl3/net_lobby.c src/platform/sdl3/partner_gate.c src/platform/sdl3/stage_preview.c src/platform/sdl3/stage_list.c src/platform/sdl3/save_list.c
                    src/platform/sdl3/fx.c src/platform/sdl3/sfx.c src/platform/sdl3/music.c src/platform/sdl3/menu_song.c src/platform/sdl3/ambience.c src/platform/sdl3/rogue_sound.c
                    src/platform/sdl3/disc_pick.c
@@ -411,6 +433,10 @@ if(ACR_BUILD_GAME)
     endif()
     if(WIN32)
         target_link_libraries(armored-corer PRIVATE ws2_32)
+    endif()
+    if(ANDROID)
+        # split screen's video out (split_android.c): its own EGL surface
+        target_link_libraries(armored-corer PRIVATE android EGL)
     endif()
     if(NOT MSVC)
         target_link_libraries(armored-corer PRIVATE m)

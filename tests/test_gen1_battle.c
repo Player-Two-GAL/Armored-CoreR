@@ -1305,11 +1305,18 @@ int main(void) {
         eb.f[0].weapon[0].barrel_ok = 3;
         acr_gen1_battle_step(&eb, none3, fire);
         {
-            int32_t ys[2] = { 0, 0 }, xs[2] = { 0, 0 };
+            int32_t ys[2] = { 0, 0 }, xs[2] = { 0, 0 }, vys[2] = { 0, 0 };
             int n = 0;
             for (int k = 0; k < ACR_GEN1_MAX_SHOTS && n < 2; ++k)
-                if (eb.shot[k].active) { ys[n] = eb.shot[k].y / 64; xs[n++] = (eb.shot[k].x - eb.f[0].ac.x) / 64; }
+                if (eb.shot[k].active) {   /* where it left: one step back along its way */
+                    ys[n] = (eb.shot[k].y - eb.shot[k].vy) / 64; vys[n] = eb.shot[k].vy;
+                    xs[n++] = (eb.shot[k].x - eb.f[0].ac.x) / 64;
+                }
             EXPECT(n == 2 && xs[0] == xs[1] && (ys[0] - ys[1] == 12 || ys[1] - ys[0] == 12));
+            /* The second (lower barrel) flies along the barrel even with a
+             * lock (0x800812E8 -> the no-lock path): level here, while the
+             * first follows the lock down to the target's middle. */
+            EXPECT(eb.f[0].locked && vys[0] != 0 && vys[1] == 0);
             if (n != 2 || xs[0] != xs[1]) printf("  two barrels: %d shots, x %d %d, y %d %d\n", n, (int)xs[0], (int)xs[1], (int)ys[0], (int)ys[1]);
         }
         /* WRR-10's mine (2026-12-03; range 0 on the disc removed it on its
@@ -1435,6 +1442,31 @@ int main(void) {
             acr_gen1_battle_step(&wb, boost_in, na2);
         }
         EXPECT(fired == 1 && wb.f[1].ap < wb.f[1].ap_max);
+        /* 2026-12-07 (owner's play-test: the wave flew off to the right):
+         * the wave starts at the blade arm's hand (blade_at, left), not at
+         * the selected weapon's muzzle (here a right-hand one). */
+        setup(&wb, 3000);
+        wb.f[0].weapons = 1; wb.f[0].weapon[0] = blade(); wb.f[0].human_plus = 1;
+        wb.f[0].muzzle_set = 1; wb.f[0].muzzle[0] = 200; wb.f[0].muzzle[1] = 120; wb.f[0].muzzle[2] = 50;
+        wb.f[0].blade_at_ok = 1; wb.f[0].blade_at[0] = -104; wb.f[0].blade_at[1] = 96; wb.f[0].blade_at[2] = 40;
+        acr_gen1_battle_step(&wb, boost_in, sw);
+        {
+            int64_t side = 0;
+            int seen = 0;
+            for (int t = 0; t < 60 && !seen; ++t) {
+                acr_gen1_battle_step(&wb, boost_in, na2);
+                for (int k = 0; k < ACR_GEN1_MAX_SHOTS && !seen; ++k) {
+                    const acr_gen1_shot *sh = &wb.shot[k];
+                    if (!sh->active || !sh->wave) continue;
+                    /* sideways from the AC along its right (vz, -vx of the flight) */
+                    const int64_t dx = sh->x - wb.f[0].ac.x, dz = sh->z - wb.f[0].ac.z;
+                    side = (dx * sh->vz - dz * sh->vx);
+                    seen = 1;
+                }
+            }
+            EXPECT(seen && side < 0);
+            if (!(seen && side < 0)) printf("  wave start: seen %d, side %lld (want < 0: the left, blade arm)\n", seen, (long long)side);
+        }
         /* LS-1000W: a wave without Human PLUS or boost (reaching 3,000), and
          * up close only the wave hits (246), no melee hits on top. */
         for (int d = 0; d < 2; ++d) {

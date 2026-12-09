@@ -168,16 +168,26 @@ static uint16_t g_spar_opts;
 static uint8_t g_spar_paint[4][4][3];
 static int g_spar_stage = -1;
 
-static int stage_count(void) {
+/* The stages offered: the fight list this import has, and for SPAR (`s`
+ * the player's store) only those the pilot has fight data for
+ * (pilot_stages; none known = all). s NULL: no filter (a Raven's test). */
+static int stage_usable(store *s, int id) {
+    if (!stage_list_have(g_import, id)) return 0;
+    const int n = pilot_stages(s);
+    return acr_gen1_arena_stage_ok(s ? s->stage : NULL, n, id);
+}
+static int stage_count_for(store *s) {
     int n = 0;
-    for (int i = 0; i < STAGE_LIST_FIGHT_N; ++i) if (stage_list_have(g_import, stage_list_fight[i])) ++n;
+    for (int i = 0; i < STAGE_LIST_FIGHT_N; ++i) if (stage_usable(s, stage_list_fight[i])) ++n;
     return n;
 }
-static int stage_at(int pos) {   /* the pos-th stage this import has */
+static int stage_at_for(store *s, int pos) {   /* the pos-th stage offered */
     for (int i = 0, n = 0; i < STAGE_LIST_FIGHT_N; ++i)
-        if (stage_list_have(g_import, stage_list_fight[i]) && n++ == pos) return stage_list_fight[i];
+        if (stage_usable(s, stage_list_fight[i]) && n++ == pos) return stage_list_fight[i];
     return 0;
 }
+static int stage_count(void) { return stage_count_for(NULL); }
+static int stage_at(int pos) { return stage_at_for(NULL, pos); }
 
 /* The opponent SPAR flies: the pilot as it is now and its AI build. */
 static int spar_foe(const store *s, const acr_gen1_pilot **p, const acr_gen1_saved_build **b, int *fights) {
@@ -193,6 +203,7 @@ static const char *spar_fault(const store *s) {
     int fights;
     if (!spar_foe(s, &p, &b, &fights)) return "SPAR NEEDS THE TRAINED PILOT (10 FIGHTS).";
     if (!stage_count()) return "THIS IMPORT HAS NO FIGHT STAGES.";
+    if (!stage_count_for((store *)s)) return "NO STAGE HERE THE PILOT HAS FOUGHT ON.";
     if (g_look && g_cat) {
         acr_gen1_fit_numbers fn;
         const unsigned f = acr_gen1_garage_check(g_look, g_cat, &fn);
@@ -235,8 +246,8 @@ static int spar_prepare(const store *s) {
     g->ai.brain = ACR_GEN1_BRAIN_UTILITY;
     g->ai.pilot = *p;
     g->ai.pilot.present = 1;
-    if (g_spar_stage < 0) g_spar_stage = 0;
-    g->stage = stage_at(g_spar_stage);
+    if (g_spar_stage < 0 || g_spar_stage >= stage_count_for((store *)s)) g_spar_stage = 0;
+    g->stage = stage_at_for((store *)s, g_spar_stage);
     SDL_snprintf(g->name[0], sizeof g->name[0], "%s / %s", g_look->ac_name, g_look->pilot_name);
     SDL_snprintf(g->name[1], sizeof g->name[1], "%s / AI PILOT", b->ac_name[0] ? b->ac_name : "AI BUILD");
     g_spar_opts = (uint16_t)(b->options & ~(1u << ACR_GEN1_OPTION_MODERN_BIT));
@@ -396,7 +407,7 @@ static int input_spar(ai_pilot_ui *ui, store *s, garage_action a) {
     if (a == GA_UP || a == GA_DOWN) { ui->sub ^= 1; sfx_ui(SFX_UI_CURSOR); return AIP_STAY; }   /* STAGE, FIGHT */
     if (a == GA_CANCEL) { sfx_ui(SFX_UI_BACK); ui->page = AIP_PAGE_MAIN; ui->msg[0] = 0; return AIP_STAY; }
     if ((a == GA_LEFT || a == GA_RIGHT) && ui->sub == 0) {
-        const int n = stage_count();
+        const int n = stage_count_for(s);
         if (n) g_spar_stage = ((g_spar_stage < 0 ? 0 : g_spar_stage) + (a == GA_RIGHT ? 1 : -1) + n) % n;
         ui->msg[0] = 0;
         sfx_ui(SFX_UI_CURSOR);
@@ -507,13 +518,15 @@ static void submit_start(ai_pilot_ui *ui, store *s) {
     const acr_gen1_profile_pick *pk = in_use(s);
     e.phrases = pk->n;
     SDL_memcpy(e.phrase, pk->phrase, sizeof e.phrase);
+    e.nstage = (uint8_t)pilot_stages(s);   /* challengers get only these (2026-12-05) */
+    SDL_memcpy(e.stage, s->stage, sizeof e.stage);
     static char text[12288];
     const size_t n = acr_gen1_arena_entry_write(&e, submit_player(s), text, sizeof text);
     store_save(s);
     if (!n || n >= sizeof text) { SDL_strlcpy(ui->msg, "COULDN'T WRITE THE ENTRY.", sizeof ui->msg); return; }
     ui->req = relay_start("POST", "/v1/arena", text, NULL);
     SDL_strlcpy(ui->msg, ui->req ? "SENDING..." : "COULDN'T START THE CONNECTION.", sizeof ui->msg);
-    SDL_Log("ai pilot: submitting to the Community Arena for %s (%d fights, %d profile lines)", s->save, e.fights, e.phrases);
+    SDL_Log("ai pilot: submitting to the Community Arena for %s (%d fights, %d profile lines, %d stages)", s->save, e.fights, e.phrases, e.nstage);
 }
 
 /* Each frame on the page: the relay's answer. */
@@ -1027,13 +1040,20 @@ static void draw_spar(ai_pilot_ui *ui, const store *s, float hud_w, float lx, fl
     y += 28;
     /* row 0: the stage */
     {
-        const int on = ui->sub == 0, n = stage_count();
+        store *ws = (store *)s;   /* (pilot_stages keeps its cache in the store) */
+        const int on = ui->sub == 0, n = stage_count_for(ws);
         if (g_spar_stage < 0 || g_spar_stage >= n) g_spar_stage = 0;
         if (on) ui_select(tx - 8, y - 5, 80, 23);
         acr_hud_text_size(tx, y, "STAGE", 12, on ? 0xff : 0xe4, on ? 0xec : 0xe0, on ? 0xc8 : 0xd4, 255);
-        if (n) acr_hud_text_size(tx, y + 22, stage_list_name(stage_at(g_spar_stage)), 12, UI_WHITE, 255);
+        if (n) acr_hud_text_size(tx, y + 22, stage_list_name(stage_at_for(ws, g_spar_stage)), 12, UI_WHITE, 255);
+        /* (2026-12-06 play-test: one dim line ran under the preview and was cut
+         * off at 480p; now two white lines inside the left column) */
+        if (pilot_stages(ws)) {
+            acr_hud_text_size(tx, y + 46, "ONLY STAGES IT", 11, UI_WHITE, 255);
+            acr_hud_text_size(tx, y + 62, "HAS FOUGHT ON.", 11, UI_WHITE, 255);
+        }
         const float pvw = 256, pvh = 144;
-        stage_list_pick_draw(n ? stage_at(g_spar_stage) : 0, g_spar_stage, n, lx + w - 22 - pvw, y, pvw, pvh, on);
+        stage_list_pick_draw(n ? stage_at_for(ws, g_spar_stage) : 0, g_spar_stage, n, lx + w - 22 - pvw, y, pvw, pvh, on);
         y += pvh + 36;
     }
     /* row 1: FIGHT */
@@ -1145,6 +1165,22 @@ static void draw_profile(ai_pilot_ui *ui, const store *s, float hud_w, float lx,
     ui_footer(hud_w, "UP/DOWN CHOOSE   A PICK   B BACK", ui->msg);
 }
 
+/* SUBMIT's stage line (2026-12-06 play-test): the stages a challenger will
+ * be offered, as many names as fit in 46 characters, then "+N MORE". */
+static void stages_line(char *out, size_t cap, store *s) {
+    const int n = pilot_stages(s);
+    if (!n) { SDL_snprintf(out, cap, "STAGES: ANY (NO STAGE DATA YET)"); return; }
+    SDL_snprintf(out, cap, "STAGES: ");
+    for (int i = 0; i < n; ++i) {
+        const char *nm = stage_list_name(s->stage[i]);
+        const size_t len = SDL_strlen(out), need = SDL_strlen(nm) + (i ? 2 : 0);
+        const int left = n - i;
+        /* room for this name, and for " +N MORE" after it unless it is the last */
+        if (len + need + (left > 1 ? 9 : 0) > 46 && i) { SDL_snprintf(out + len, cap - len, " +%d MORE", left); return; }
+        SDL_snprintf(out + len, cap - len, "%s%s", i ? ", " : "", nm);
+    }
+}
+
 static void draw_submit(ai_pilot_ui *ui, const store *s, float hud_w, float lx, float w, float tx) {
     char line[128];
     (void)lx; (void)w;
@@ -1157,7 +1193,10 @@ static void draw_submit(ai_pilot_ui *ui, const store *s, float hud_w, float lx, 
     SDL_snprintf(line, sizeof line, "AC     %s", look_ac());
     acr_hud_text_size(tx, y, line, 12, UI_WHITE, 255);
     y += 20;
-    SDL_snprintf(line, sizeof line, "FLOWN BY YOUR AI PILOT, TRAINED ON %d FIGHTS", s->pilot_fights);
+    SDL_snprintf(line, sizeof line, "FLOWN BY YOUR AI PILOT (%d FIGHTS)", s->pilot_fights);
+    acr_hud_text_size(tx, y, line, 12, UI_WHITE, 255);
+    y += 20;
+    stages_line(line, sizeof line, (store *)s);   /* challengers get only these (PR #311) */
     acr_hud_text_size(tx, y, line, 12, UI_WHITE, 255);
     y += 26;
     {
@@ -1175,8 +1214,8 @@ static void draw_submit(ai_pilot_ui *ui, const store *s, float hud_w, float lx, 
     if (bf) SDL_snprintf(line, sizeof line, "AI BUILD: %s", bf);
     acr_hud_text_size(tx, y, bf ? line : "THE AI BUILD PASSES VS START.", 12, bf ? 0xff : 0x8c, bf ? 0x5a : 0xe0, bf ? 0x4e : 0x9a, 255);
     y += 20;
-    para(tx, y, 11, 46, s->submitted ? "UPDATE REPLACES YOUR ENTRY. THE NAMES COME FROM YOUR GARAGE. NO SHARE CODE."
-                                     : "ONE ENTRY PER PLAYER: A LATER SUBMIT REPLACES IT. THE NAMES COME FROM YOUR GARAGE. NO SHARE CODE.",
+    para(tx, y, 11, 46, s->submitted ? "UPDATE REPLACES YOUR ENTRY. NAMES FROM YOUR GARAGE. NO SHARE CODE."
+                                     : "ONE ENTRY PER PLAYER; A NEW SUBMIT REPLACES IT. NAMES FROM YOUR GARAGE. NO SHARE CODE.",
          UI_WHITE);
     {   /* the button */
         const float bw = 200, bh = 32, bx = hud_w * 0.5f - bw * 0.5f, by = 370;

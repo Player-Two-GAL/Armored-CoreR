@@ -18,7 +18,7 @@ static double seconds(clock_t start) {
 
 int main(void) {
     const int n = ACR_GEN1_RANK_BUILDS, repeats = 20;
-    const acr_gen1_rank_key key = {35, 27, 5};
+    const acr_gen1_rank_key key = {35, 27, 5, 1};
     for (int i = 0; i < n; ++i)
         snprintf(codes[i], sizeof codes[i], "C%03d-TEST", i);
     acr_gen1_rank_cache_read(&cache, NULL, &key);

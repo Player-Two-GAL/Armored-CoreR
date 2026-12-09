@@ -210,8 +210,42 @@ static int export_pp_missions(const char *out_dir, char *err, size_t err_size) {
     snprintf(missions, sizeof missions, "%s/missions", out_dir);
     uint32_t n = 0;
     if (!make_dirs(stages, 1) || !acr_export_pp_mission_stages(pp, moa, stages, &n, err, err_size)) return 0;
-    if (!acr_export_moa_units(moa, pp, units, stages, &n, err, err_size)) return 0;
+    char ac1[ACR_PATH_MAX + 32];
+    snprintf(ac1, sizeof ac1, "%s/" ACR_AC1_FOLDER "/unpacked/GG/COM/RTIM/001.bin", out_dir);
+    FILE *af = fopen(ac1, "rb");
+    if (af) fclose(af);
+    snprintf(ac1, sizeof ac1, "%s/" ACR_AC1_FOLDER "/unpacked", out_dir);
+    if (!acr_export_gen1_units(moa, pp, af ? ac1 : NULL, units, stages, &n, err, err_size)) return 0;
     if (!make_dirs(missions, 1) || !acr_export_pp_missions(pp, missions, &n, err, err_size)) return 0;
+    return 1;
+}
+
+/* Armored Core's (AC1) mission maps (2026-12-08) as stages 101-160, for
+ * Armored-CoreR's own missions, then every mission map's units again with
+ * AC1's last (U-numbers of MoA's and Phantasma's stay put). Needs MoA's
+ * archives (light sets) and AC1's RTIM.T. Returns 1 done, 0 failed, -1 not
+ * all there. */
+static int export_ac1_maps(const char *out_dir, char *err, size_t err_size) {
+    char moa[ACR_PATH_MAX + 16], pp[ACR_PATH_MAX + 16], ac1[ACR_PATH_MAX + 32], probe[ACR_PATH_MAX + 64];
+    snprintf(moa, sizeof moa, "%s/unpacked", out_dir);
+    snprintf(pp, sizeof pp, "%s/pp/unpacked", out_dir);
+    snprintf(ac1, sizeof ac1, "%s/" ACR_AC1_FOLDER "/unpacked", out_dir);
+    snprintf(probe, sizeof probe, "%s/GG/COM/FDAT/206.bin", moa);
+    FILE *f = fopen(probe, "rb");
+    if (!f) return -1;
+    fclose(f);
+    snprintf(probe, sizeof probe, "%s/GG/COM/RTIM/001.bin", ac1);
+    if (!(f = fopen(probe, "rb"))) return -1;
+    fclose(f);
+    snprintf(probe, sizeof probe, "%s/GG/MS/MIS/000.bin", pp);
+    const int have_pp = (f = fopen(probe, "rb")) != NULL;
+    if (f) fclose(f);
+    char stages[ACR_PATH_MAX + 16], units[ACR_PATH_MAX + 16];
+    snprintf(stages, sizeof stages, "%s/stages", out_dir);
+    snprintf(units, sizeof units, "%s/units", out_dir);
+    uint32_t n = 0;
+    if (!make_dirs(stages, 1) || !acr_export_ac1_mission_stages(ac1, moa, stages, &n, err, err_size)) return 0;
+    if (!acr_export_gen1_units(moa, have_pp ? pp : NULL, ac1, units, stages, &n, err, err_size)) return 0;
     return 1;
 }
 
@@ -249,7 +283,8 @@ static int visit_ac1(void *ctx, const char *disc_path, uint32_t lba, uint32_t by
     size_t n = 0;
     for (const char *q = disc_path; *q && n + 1 < sizeof up; ++q) up[n++] = (char)toupper((unsigned char)*q);
     up[n] = 0;
-    if (!strstr(up, "GG/COM/FDAT.T") && !strstr(up, "GG/MS/MENU_TIM.T")) return 1;
+    /* RTIM.T since 2026-12-08: its mission maps' textures (stages 101-160). */
+    if (!strstr(up, "GG/COM/FDAT.T") && !strstr(up, "GG/MS/MENU_TIM.T") && !strstr(up, "GG/COM/RTIM.T")) return 1;
     return visit(ctx, disc_path, lba, bytes, is_dir);
 }
 static int import_ac1(acr_disc *disc, const char *out_dir, acr_import_stats *stats, char *err, size_t err_size) {
@@ -266,7 +301,7 @@ static int import_ac1(acr_disc *disc, const char *out_dir, acr_import_stats *sta
     snprintf(file, sizeof file, "%s/ranking.toml", ac1);
     if (!acr_export_ac1_ranking(unpacked, file, &stats->ac1_ravens, err, err_size)) return 0;
     stats->ac1 = 1;
-    return 1;
+    return export_ac1_maps(out_dir, err, err_size) != 0;   /* its mission maps, once MoA's disc is in */
 }
 
 static int import_disc(const char *disc_path, const char *out_dir, acr_import_stats *stats,
@@ -418,6 +453,12 @@ int acr_import_refresh_notify(const char *out_dir, void (*before)(void *ctx), vo
     snprintf(dir, sizeof dir, "%s/sfx", out_dir);
     if (!(f = fopen(probe, "rb")) && begin() && make_dirs(dir, 1) && acr_export_moa_menu_sfx(unpacked, dir, err, sizeof err)) done |= 1;
     if (f) fclose(f);
+    /* The fight's own sounds (boost, shots, hits; sfx.c loads NN.wav): an
+     * import missing them had silent fights (owner, 2026-12-08: no sound in
+     * arena or missions). Written again whenever 01.wav is not there. */
+    snprintf(probe, sizeof probe, "%s/sfx/01.wav", out_dir);
+    if (!(f = fopen(probe, "rb")) && begin() && make_dirs(dir, 1) && acr_export_moa_sfx(unpacked, dir, err, sizeof err)) done |= 1;
+    if (f) fclose(f);
     snprintf(probe, sizeof probe, "%s/arena/00-arena/01-emblem.tim", out_dir);
     snprintf(dir, sizeof dir, "%s/arena", out_dir);
     uint32_t n = 0;
@@ -518,6 +559,28 @@ int acr_import_refresh_notify(const char *out_dir, void (*before)(void *ctx), vo
         if (gf) { head[fread(head, 1, sizeof head - 1, gf)] = 0; fclose(gf); }
         f = strstr(head, "<event c>") ? fopen(probe, "rb") : NULL;
     }
+    if (f) {   /* 2026-12-07: imports from before the stages' lights.txt (the light set each area
+                * lights its ACs with; SETTINGS > GRAPHICS > AC LIGHTING): stages again */
+        fclose(f);
+        char sp[ACR_PATH_MAX + 32], lp[ACR_PATH_MAX + 32];
+        snprintf(sp, sizeof sp, "%s/stages/39/stage.toml", out_dir);
+        snprintf(lp, sizeof lp, "%s/stages/39/lights.txt", out_dir);
+        FILE *sf = fopen(sp, "rb"), *lf = fopen(lp, "rb");
+        const int again = sf && !lf;
+        if (sf) fclose(sf);
+        if (lf) fclose(lf);
+        f = again ? NULL : fopen(probe, "rb");
+    }
+    if (f) {   /* 2026-12-07: imports from before the breakables' wrecks (map 4's crater: the
+                * eight ground pieces the meteorite breaks become their wreck models) have no
+                * "(wreck area: " note in gimmicks.txt: stages again */
+        fclose(f);
+        char gpath[ACR_PATH_MAX + 32], head[4096] = "";
+        snprintf(gpath, sizeof gpath, "%s/stages/04/gimmicks.txt", out_dir);
+        FILE *gf = fopen(gpath, "rb");
+        if (gf) { head[fread(head, 1, sizeof head - 1, gf)] = 0; fclose(gf); }
+        f = !head[0] || strstr(head, "(wreck area: ") ? fopen(probe, "rb") : NULL;
+    }
     if (!f) {
         snprintf(dir, sizeof dir, "%s/stages", out_dir);
         snprintf(probe, sizeof probe, "%s/units", out_dir);
@@ -538,6 +601,18 @@ int acr_import_refresh_notify(const char *out_dir, void (*before)(void *ctx), vo
         if ((f = fopen(probe, "rb"))) { head[fread(head, 1, sizeof head - 1, f)] = 0; fclose(f); f = NULL; }
         if (head[0] && !strstr(head, "placeholder") && begin() && export_pp_missions(out_dir, err, sizeof err) == 1) done |= 32;
     }
+    /* Armored Core's (AC1) mission maps (2026-12-08): imports with AC1's
+     * RTIM.T and no stage 101 get them (an AC1 disc imported before this
+     * date has no RTIM.T: import it again). */
+    snprintf(probe, sizeof probe, "%s/stages/101/stage.toml", out_dir);
+    if ((f = fopen(probe, "rb"))) { fclose(f); f = NULL; }
+    else {
+        snprintf(probe, sizeof probe, "%s/" ACR_AC1_FOLDER "/unpacked/GG/COM/RTIM/001.bin", out_dir);
+        if ((f = fopen(probe, "rb"))) {   /* checked first, so imports without AC1 show no refresh card */
+            fclose(f); f = NULL;
+            if (begin() && export_ac1_maps(out_dir, err, sizeof err) == 1) done |= 64;
+        }
+    }
     /* 2026-12-01: blades' garage models all wore blade 5's skin (each
      * blade's own is the second TIM in its WEL_T entry, which older imports
      * didn't read): imports without "textures" in blade 00's part.toml get
@@ -547,6 +622,19 @@ int acr_import_refresh_notify(const char *out_dir, void (*before)(void *ctx), vo
         char head[2048] = "";
         if ((f = fopen(probe, "rb"))) { head[fread(head, 1, sizeof head - 1, f)] = 0; fclose(f); f = NULL; }
         if (head[0] && !strstr(head, "\ntextures")) {
+            uint32_t parts = 0, sets = 0;
+            snprintf(dir, sizeof dir, "%s/models", out_dir);
+            if (begin() && acr_export_moa_models(menu, unpacked, dir, &parts, &sets, err, sizeof err)) done |= 128;
+        }
+    }
+    /* 2026-12-07: the XCL-01 sets' own one-booster copy (boosters' part.toml
+     * gains variant_NN lines): imports whose booster 00 has none get the part
+     * models again. */
+    snprintf(probe, sizeof probe, "%s/models/booster/00/part.toml", out_dir);
+    {
+        char head[4096] = "";
+        if ((f = fopen(probe, "rb"))) { head[fread(head, 1, sizeof head - 1, f)] = 0; fclose(f); f = NULL; }
+        if (head[0] && !strstr(head, "\nvariant_")) {
             uint32_t parts = 0, sets = 0;
             snprintf(dir, sizeof dir, "%s/models", out_dir);
             if (begin() && acr_export_moa_models(menu, unpacked, dir, &parts, &sets, err, sizeof err)) done |= 128;

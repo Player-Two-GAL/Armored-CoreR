@@ -230,7 +230,10 @@ void demo_model_garage_pose(const demo_model *m, acr_pose *pose) {
 }
 
 int demo_core_single_booster(const char *name) {
-    return name && (!SDL_strncasecmp(name, "XCL", 3) || !SDL_strncasecmp(name, "XXL", 3));
+    /* XCL-01 only (2026-12-07). XXL-D0 is drawn in the XCA-00 sets
+     * (Master of Arena looks cores 3 and 4 up as core 0), whose booster
+     * copies are both pods: the disc draws both, mostly inside its core. */
+    return name && !SDL_strncasecmp(name, "XCL", 3);
 }
 
 int demo_model_part_box(const demo_model *m, const acr_pose *pose, unsigned kinds, int side, float scale,
@@ -247,6 +250,10 @@ static int booster_centre(const demo_model *m, const acr_pose *pose, float *x) {
 void demo_model_single_booster(demo_model *m) {
     demo_part_model *p = &m->part[ACR_PART_BOOSTER];
     if (!m->ok || !p->present || p->pieces < 2) return;
+    /* The set's own copy already is one booster (XCL-01 sets: piece 1 a
+     * hidden marker, piece 0 centred and lower; acr-import 2026-12-07):
+     * draw it as the disc does. Older imports still take the move below. */
+    for (int k = 1; k < p->pieces; ++k) if (p->marker[k]) return;
     for (int k = 1; k < p->pieces; ++k) p->marker[k] = 1;   /* the other pod: not drawn */
     /* Measured, not worked out from the skeleton: piece 0's place in the
      * standing pose, then again nudged 1 unit, gives how far a shift moves
@@ -633,8 +640,22 @@ int demo_model_part_reach(const demo_model *m, const acr_pose *pose, unsigned ki
     return 1;
 }
 
+/* SHADOWS (2026-12-07): the next demo_model_draw_pose also lays the model
+ * flat on the floor at `floor_y` as its shadow (straight down, as the
+ * disc's light set 0's main light falls), black at `alpha`. */
+static int g_shadow_next;
+static float g_shadow_y;
+static uint8_t g_shadow_a;
+void demo_model_shadow_next(int on, float floor_y, uint8_t alpha) {
+    g_shadow_next = on;
+    g_shadow_y = floor_y;
+    g_shadow_a = alpha;
+}
+
 void demo_model_draw_pose(const demo_model *m, const acr_pose *pose, float x, float y, float z,
                           float yaw, float scale, const acr_lighting *light) {
+    const int shadow = g_shadow_next;
+    g_shadow_next = 0;
     if (!m->ok) return;
     float mat[ACR_SKEL_MAX_NODES][12];
     acr_pose_matrices(&m->skel, pose, mat);
@@ -740,6 +761,16 @@ void demo_model_draw_pose(const demo_model *m, const acr_pose *pose, float x, fl
                                 ACR_MESH_PS1_TEXEL | (semi ? ACR_MESH_SEMI : 0) | (g == G_EMBLEM ? ACR_MESH_OVERLAY : 0));
         }
     if (wn) acr_render_lines(g_wire, wn);
+    if (shadow && n) {   /* after the model, so its own body hides the shadow under it */
+        for (int t = 0; t < n * 3; ++t) {
+            acr_vtx *o = &g_out[t];
+            o->y = g_shadow_y;
+            o->r = o->g = o->b = 0;
+            o->a = g_shadow_a;
+            o->u = o->v = 0;
+        }
+        acr_render_mesh(g_out, n * 3, 0, ACR_MESH_SHADOW);
+    }
 }
 
 /* ---- one garage model (OPTIONAL PARTS) ---- */

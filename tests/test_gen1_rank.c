@@ -10,7 +10,7 @@ static int failures;
 #define EXPECT(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 static acr_gen1_rank_cache g_c, g_c2;
-static const acr_gen1_rank_key k_key = { 32, 27, 3 };
+static const acr_gen1_rank_key k_key = { 32, 27, 3, 0 };
 
 static void add_line(acr_gen1_rank_cache *c, const char *line) {
     acr_gen1_rank_result r;
@@ -34,6 +34,7 @@ int main(void) {
     EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=x wins=1:0", &r));
     EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=lots", &r));
     EXPECT(!acr_gen1_rank_parse_line(NULL, &r));
+
     /* Worker records must never silently truncate codes or numbers. Keep
      * backwards-compatible optional AP/draw fields and trailing metadata. */
     EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0", NULL));
@@ -108,7 +109,7 @@ int main(void) {
     EXPECT(acr_gen1_rank_cache_read(&g_c2, text, &k_key) == 3);
     f = acr_gen1_rank_find(&g_c2, "J8F7-PLAB", "PPWT-FMP8");
     EXPECT(f && f->wins_a == 2 && f->ap_b == 30);
-    const acr_gen1_rank_key newer = { 33, 27, 3 }, other_stage = { 32, 39, 3 };
+    const acr_gen1_rank_key newer = { 33, 27, 3, 0 }, other_stage = { 32, 39, 3, 0 };
     EXPECT(acr_gen1_rank_cache_read(&g_c2, text, &newer) == 0 && g_c2.key.rules == 33);
     EXPECT(acr_gen1_rank_cache_read(&g_c2, text, &other_stage) == 0);
     EXPECT(acr_gen1_rank_cache_read(&g_c2, "rules = 32\nstage = 27\nrounds = 3\nAAAA BBBB x y z\n", &k_key) == 0);
@@ -161,7 +162,7 @@ int main(void) {
      * code's fights; codes not seen before keep theirs. */
     {
         static acr_gen1_rank_cache c3;
-        const acr_gen1_rank_key k = { 35, 27, 5 };
+        const acr_gen1_rank_key k = { 35, 27, 5, 0 };
         acr_gen1_rank_cache_read(&c3, NULL, &k);
         acr_gen1_rank_result r;
         EXPECT(acr_gen1_rank_parse_line("RANK a=AAAA-AAAA b=BBBB-BBBB wins=3:1 draws=0 ap=1:1", &r)); acr_gen1_rank_add(&c3, &r);
@@ -180,6 +181,50 @@ int main(void) {
         EXPECT(c3.count == 1 && acr_gen1_rank_find(&c3, "AAAA-AAAA", "CCCC-CCCC") && !acr_gen1_rank_find(&c3, "AAAA-AAAA", "BBBB-BBBB"));
     }
 
+    /* The stage a pair fights on (owner, 2026-12-06). */
+    {
+        const uint8_t silo_ocean[] = { 27, 39 }, ocean_city[] = { 36, 39 }, city[] = { 36 }, garden[] = { 25 };
+        uint8_t have[100] = { 0 };
+        have[25] = have[27] = have[36] = 1;   /* no Ocean Platform in this import */
+        EXPECT(acr_gen1_rank_pair_stage(NULL, 0, NULL, 0, 27, NULL) == 27);                 /* no lists: Green Silo */
+        EXPECT(acr_gen1_rank_pair_stage(silo_ocean, 2, NULL, 0, 27, NULL) == 27);           /* one knows it, one any */
+        EXPECT(acr_gen1_rank_pair_stage(city, 1, NULL, 0, 27, NULL) == 36);                 /* its only stage */
+        EXPECT(acr_gen1_rank_pair_stage(silo_ocean, 2, ocean_city, 2, 27, NULL) == 39);     /* the shared one */
+        EXPECT(acr_gen1_rank_pair_stage(ocean_city, 2, silo_ocean, 2, 27, NULL) == 39);     /* either way round */
+        EXPECT(acr_gen1_rank_pair_stage(silo_ocean, 2, ocean_city, 2, 27, have) == 27);     /* shared one not here */
+        EXPECT(acr_gen1_rank_pair_stage(ocean_city, 2, city, 1, 27, have) == 36);
+        EXPECT(acr_gen1_rank_pair_stage(garden, 1, city, 1, 27, NULL) == 27);               /* nothing shared */
+        /* the rule is part of the results' key: results from before it are fought again */
+        const acr_gen1_rank_key k0 = { 38, 27, 5, 0 }, k1 = { 38, 27, 5, 1 };
+        static acr_gen1_rank_cache c0, c1;
+        acr_gen1_rank_cache_read(&c0, NULL, &k0);
+        acr_gen1_rank_add(&c0, &r);
+        char text[512];
+        acr_gen1_rank_cache_write(&c0, text, sizeof text);
+        EXPECT(strstr(text, "pick") == NULL);
+        EXPECT(acr_gen1_rank_cache_read(&c1, text, &k1) == 0);
+        acr_gen1_rank_cache_read(&c1, NULL, &k1);
+        acr_gen1_rank_add(&c1, &r);
+        acr_gen1_rank_cache_write(&c1, text, sizeof text);
+        EXPECT(strstr(text, "pick = 1\n") != NULL);
+        EXPECT(acr_gen1_rank_cache_read(&c0, text, &k1) == 1);
+    }
+
+    /* Sorted insertion must survive the new stage-selection cache key. */
+    {
+        const acr_gen1_rank_key key = { 38, 27, 5, 1 };
+        static acr_gen1_rank_cache x, y;
+        acr_gen1_rank_cache_read(&x, NULL, &key);
+        add_line(&x, "RANK a=ZZ b=BB wins=3:1");
+        add_line(&x, "RANK a=AA b=ZZ wins=3:0");
+        add_line(&x, "RANK a=BB b=AA wins=2:3");
+        char text[1024];
+        acr_gen1_rank_cache_write(&x, text, sizeof text);
+        EXPECT(acr_gen1_rank_cache_read(&y, text, &key) == 3);
+        EXPECT(!strcmp(y.r[0].a, "AA") && !strcmp(y.r[0].b, "BB"));
+        acr_gen1_rank_forget(&y, "zz");
+        EXPECT(y.count == 1 && acr_gen1_rank_find(&y, "BB", "AA") != NULL);
+    }
     if (failures) printf("%d failure(s)\n", failures);
     else printf("rank: all ok\n");
     return failures ? 1 : 0;

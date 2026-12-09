@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "acr_gen2_link.h"
+#include "acr_gen2_body.h"
 
 static int failures;
 #define EXPECT(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -87,6 +88,80 @@ int main(void)
     g1.x = 64 * 5000; g1.z = 0; g1.y = 0;
     run(&l, &g1, none, 60, 1);
     EXPECT(labs((long)(g1.x - 64 * 5000)) < 64);
+
+    /* [Gen 2] The test AC's body: AP 745 + 2870 + 1702 + 3828; defence
+     * 1677 shell / 1738 energy -> factors 33 / 32; stability 64 x 1.674 x
+     * 0.932 x 0.970; radiator RBG-CM6 with HOY-B999. */
+    {
+        acr_gen2_armour a = acr_gen2_test_armour;
+        acr_gen2_body b;
+        acr_gen2_body_compute(&a, &b);
+        EXPECT(b.ap == 9145);
+        EXPECT(b.shell_factor == 33 && b.energy_factor == 32);
+        EXPECT(b.stability >= 95 && b.stability <= 97);
+        EXPECT(b.heat_limit == 580.0f);
+        EXPECT(b.cool > 0.29f && b.cool < 0.30f && b.cool_over > 0.88f && b.cool_over < 0.89f);
+        acr_gen1_fighter f;
+        memset(&f, 0, sizeof f);
+        acr_gen2_body_fit(&f, &b);
+        EXPECT(f.gen2 && f.ap == 9145 && f.ap_max == 9145 && f.gen2_damage_pct == 360);
+        EXPECT(f.gen2_temp_limit == 5800000 && f.gen2_cool > 2900 && f.gen2_cool < 3000 && f.gen2_cool_over > 8800 && f.gen2_cool_over < 8900);
+    }
+
+    {   /* the AI's overboost: lit far off on full energy, put out up close; the charge is never called off */
+        fresh(&l, &g1, 0);
+        run(&l, &g1, none, 60, 30);
+        const int32_t full = l.stats.boost_max;
+        l.ac.energy = full;
+        EXPECT(acr_gen2_link_ai_overboost(&l, 400.0f, 1));
+        EXPECT(!acr_gen2_link_ai_overboost(&l, 400.0f, 0));     /* not going forward */
+        EXPECT(!acr_gen2_link_ai_overboost(&l, 150.0f, 1));     /* close enough already */
+        l.ac.energy = full / 2;
+        EXPECT(!acr_gen2_link_ai_overboost(&l, 400.0f, 1));     /* not enough energy */
+        l.ac.energy = full;
+        acr_gen2_input ob = acr_gen2_link_input(&fwd, 1);
+        acr_gen2_link_step(&l, &g1, &ob, 60, NULL, 20000);
+        EXPECT(l.ac.ob_charge > 0);
+        EXPECT(!acr_gen2_link_ai_overboost(&l, 400.0f, 1));     /* charging: a press would cancel it */
+        run(&l, &g1, fwd, 60, ACR_GEN2_OB_CHARGE_FRAMES + 10);
+        EXPECT(l.ac.state == ACR_GEN2_ST_OVERBOOST);
+        EXPECT(!acr_gen2_link_ai_overboost(&l, 400.0f, 1));     /* on and still far: keep going */
+        EXPECT(acr_gen2_link_ai_overboost(&l, 50.0f, 1));       /* arrived: put it out */
+        l.ac.energy = full / 5;
+        EXPECT(acr_gen2_link_ai_overboost(&l, 400.0f, 1));      /* low energy: put it out */
+    }
+
+    {   /* [Gen2] the blade: the AC2 body lunges at a Gen 1 AC 30 m ahead and
+         * stops at its body, and the Gen 1 battle's own lunge shifting the
+         * Gen 1 AC during the swing is not taken for a teleport */
+        fresh(&l, &g1, 0);
+        acr_gen2_build b = acr_gen2_test_build;
+        b.has_blade = 1;
+        b.blade_cost = 2050;
+        b.blade_wait = 38;
+        acr_gen2_link_init(&l, &acr_gen2_tuning_ac2, &b, &acr_gen2_test_gait);
+        run(&l, &g1, none, 60, 2);
+        acr_gen1_ac foe;
+        memset(&foe, 0, sizeof foe);
+        foe.z = (int32_t)(30.0f * ACR_GEN2_SIM_PER_UNIT);   /* Gen 1 forward is +z */
+        acr_gen2_target t;
+        acr_gen2_link_target(&t, &foe);
+        EXPECT(acr_gen2_link_blade_ready(&l));
+        acr_gen2_input i = acr_gen2_link_input(&fwd, 0);
+        i.target = &t;
+        i.blade = 1;
+        acr_gen2_link_step(&l, &g1, &i, 60, NULL, 20000);
+        EXPECT(l.ac.state == ACR_GEN2_ST_BLADE);
+        i.blade = 0;
+        for (int k = 0; k < 40; ++k) {
+            g1.z += 5000;                                   /* the Gen 1 lunge's shift */
+            acr_gen2_link_step(&l, &g1, &i, 60, NULL, 20000);
+        }
+        const float gap = (float)(foe.z - g1.z) / ACR_GEN2_SIM_PER_UNIT;
+        EXPECT(l.ac.state == ACR_GEN2_ST_BLADE || l.ac.state == ACR_GEN2_ST_BLADE_END);
+        EXPECT(gap > ACR_GEN2_AC_RADIUS + t.radius - 0.01f && gap < 12.5f);   /* at its body, not through it */
+        EXPECT(!acr_gen2_link_blade_ready(&l));
+    }
 
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("gen2 link: ok\n");

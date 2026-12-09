@@ -1,0 +1,550 @@
+/* Armored-CoreR's own missions from text files. See acr_gen1_custom.h. */
+#include "acr_gen1_custom.h"
+#include "acr_gen1_mission.h"
+#include "acr_gen1_ai.h"
+#include "acr_gen1_fit.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void say_err(char *err, size_t n, const char *what, const char *detail) {
+    if (err && n) snprintf(err, n, "%s%s%s", what, detail && *detail ? ": " : "", detail ? detail : "");
+}
+
+static const char *skip_space(const char *p, const char *e) {
+    while (p < e && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+    return p;
+}
+
+/* A "string" at p (escapes \n \" \\); returns past it. */
+static const char *read_string(const char *p, const char *e, char *out, size_t cap) {
+    size_t o = 0;
+    if (cap) out[0] = 0;
+    if (p >= e || *p != '"') return p;
+    for (++p; p < e && *p != '"' && *p != '\n'; ++p) {
+        char c = *p;
+        if (c == '\\' && p + 1 < e) { ++p; c = *p == 'n' ? '\n' : *p; }
+        if (o + 1 < cap) out[o++] = c;
+    }
+    if (cap) out[o] = 0;
+    return p < e && *p == '"' ? p + 1 : p;
+}
+
+/* [a, b, c] of numbers; returns how many were stored (at most cap). */
+static int read_numbers(const char **pp, const char *e, int *out, int cap) {
+    const char *p = *pp;
+    int n = 0;
+    if (p >= e || *p != '[') return 0;
+    ++p;
+    while (p < e && *p != ']') {
+        if ((*p >= '0' && *p <= '9') || *p == '-') {
+            char *q;
+            const long v = strtol(p, &q, 10);
+            if (n < cap) out[n++] = (int)v;
+            p = q;
+        } else ++p;
+    }
+    *pp = p < e ? p + 1 : p;
+    return n;
+}
+
+int acr_gen1_custom_parse(const char *text, size_t len, acr_gen1_custom *c, char *err, size_t err_size) {
+    memset(c, 0, sizeof *c);
+    c->music = -1;
+    c->map = -1;
+    c->add_from = -1;
+    c->add_from2 = -1;
+    c->enemy_damage = c->enemy_impact = 100;
+    c->enemy_reach = 100;
+    c->squad_ap = c->squad_damage = 100;
+    if (err && err_size) err[0] = 0;
+    const char *e = text + len;
+    while (e > text && e[-1] == 0) --e;   /* built-in texts end in a 0 */
+    int in_pages = 0, have_win = 0;
+    for (const char *line = text; line < e; ) {
+        const char *next = memchr(line, '\n', (size_t)(e - line));
+        const char *le = next ? next : e;
+        const char *p = skip_space(line, le);
+        if (in_pages) {
+            if (p < le && *p == ']') in_pages = 0;
+            else if (p < le && *p == '"' && c->pages < ACR_GEN1_MISSION_PAGES)
+                read_string(p, le, c->page[c->pages++], ACR_GEN1_MISSION_TEXT);
+        } else if (p < le && *p != '#') {
+            char key[16];
+            size_t k = 0;
+            while (p < le && *p != ' ' && *p != '\t' && *p != '=' && k + 1 < sizeof key) key[k++] = *p++;
+            key[k] = 0;
+            p = skip_space(p, le);
+            if (p < le && *p == '=') {
+                p = skip_space(p + 1, le);
+                if (!strcmp(key, "id")) read_string(p, le, c->id, sizeof c->id);
+                else if (!strcmp(key, "name")) read_string(p, le, c->name, sizeof c->name);
+                else if (!strcmp(key, "requester")) read_string(p, le, c->requester, sizeof c->requester);
+                else if (!strcmp(key, "layout")) read_string(p, le, c->layout, sizeof c->layout);
+                else if (!strcmp(key, "reward")) c->reward = (int32_t)strtol(p, NULL, 10);
+                else if (!strcmp(key, "map")) c->map = (int16_t)strtol(p, NULL, 10);
+                else if (!strcmp(key, "start")) c->start = (uint8_t)strtol(p, NULL, 10);
+                else if (!strcmp(key, "fence")) { long v = strtol(p, NULL, 10); c->fence = v < 0 ? 0 : v > 60000 ? 60000 : (int32_t)v; }
+                else if (!strcmp(key, "intro")) {
+                    char w[16];
+                    read_string(p, le, w, sizeof w);
+                    if (!strcmp(w, "drop")) c->drop_intro = 1;
+                    else if (!strcmp(w, "squad")) c->squad_intro = 1;
+                    else { say_err(err, err_size, "intro must be \"squad\" or \"drop\"", w); return 0; }
+                }
+                else if (!strcmp(key, "fog")) {   /* fog = [start, end], world units from the eye */
+                    char *q;
+                    if (*p == '[') ++p;
+                    const long a = strtol(p, &q, 10);
+                    while (q < le && (*q == ',' || *q == ' ')) ++q;
+                    const long z = strtol(q, NULL, 10);
+                    if (a < 500 || z <= a || z > 200000) { say_err(err, err_size, "fog needs [start, end], 500 <= start < end", ""); return 0; }
+                    c->fog_start = (int32_t)a; c->fog_end = (int32_t)z;
+                }
+                else if (!strcmp(key, "dust")) c->dust = !strncmp(p, "true", 4);
+                else if (!strcmp(key, "music")) {
+                    const long v = strtol(p, NULL, 10);
+                    if (v < 0 || v > 63) { say_err(err, err_size, "music must be an XA song, 0-63", c->id); return 0; }
+                    c->music = (int16_t)v;
+                }
+                else if (!strcmp(key, "squad_ap") || !strcmp(key, "squad_damage")) {
+                    long v = strtol(p, NULL, 10);
+                    v = v < 1 ? 1 : v > 200 ? 200 : v;
+                    if (key[6] == 'a') c->squad_ap = (uint8_t)v;
+                    else c->squad_damage = (uint8_t)v;
+                }
+                else if (!strcmp(key, "enemy_damage") || !strcmp(key, "enemy_impact")) {
+                    long v = strtol(p, NULL, 10);
+                    v = v < 1 ? 1 : v > 200 ? 200 : v;
+                    if (key[6] == 'd') c->enemy_damage = (uint8_t)v;
+                    else c->enemy_impact = (uint8_t)v;
+                }
+                else if (!strcmp(key, "enemy_reach")) {
+                    long v = strtol(p, NULL, 10);
+                    c->enemy_reach = (uint8_t)(v < 100 ? 100 : v > 250 ? 250 : v);
+                }
+                else if (!strcmp(key, "time")) {
+                    char t[16];
+                    read_string(p, le, t, sizeof t);
+                    char *q;
+                    const long m = strtol(t, &q, 10);
+                    const long s = *q == ':' ? strtol(q + 1, NULL, 10) : 0;
+                    if (m >= 0 && s >= 0 && s < 60 && m * 60 + s > 0)
+                        c->time_ticks = (uint32_t)((m * 60 + s) * ACR_GEN1_CUSTOM_TICKS_PER_S);
+                }
+                else if (!strcmp(key, "remove")) {
+                    int v[64];
+                    const int n = read_numbers(&p, le, v, 64);
+                    for (int i = 0; i < n; ++i)
+                        if (v[i] >= 4 && v[i] < 64) c->leave_out |= (uint64_t)1 << v[i];
+                }
+                else if (!strcmp(key, "wrecked")) {
+                    int v[64];
+                    const int n = read_numbers(&p, le, v, 64);
+                    for (int i = 0; i < n; ++i)
+                        if (v[i] >= 4 && v[i] < 64) c->wrecked |= (uint64_t)1 << v[i];
+                }
+                else if (!strcmp(key, "add_from")) c->add_from = (int16_t)strtol(p, NULL, 10);
+                else if (!strcmp(key, "add_from2")) c->add_from2 = (int16_t)strtol(p, NULL, 10);
+                else if (!strcmp(key, "start_at")) {
+                    int v[4] = { 0, 0, 0, 0 };
+                    if (read_numbers(&p, le, v, 4) < 3) { say_err(err, err_size, "start_at must be [x, y, z, facing]", c->id); return 0; }
+                    for (int i = 0; i < 4; ++i) c->start_at[i] = v[i];
+                    c->start_at[3] &= 4095;
+                    c->start_on = 1;
+                }
+                else if (!strcmp(key, "kill_pay")) { const long v = strtol(p, NULL, 10); c->kill_pay = v < 0 ? 0 : v > 100000 ? 100000 : (int32_t)v; }
+                else if (!strcmp(key, "allies") || !strcmp(key, "defend") || !strcmp(key, "later") || !strcmp(key, "wave")) {
+                    int v[64];
+                    const int n = read_numbers(&p, le, v, 64);
+                    uint64_t bits = 0;
+                    for (int i = 0; i < n; ++i)
+                        if (v[i] >= 4 && v[i] < 64) bits |= (uint64_t)1 << v[i];
+                    if (key[0] == 'a') c->allies |= bits;
+                    else if (key[0] == 'd') c->defend |= bits;
+                    else if (key[0] == 'l') c->later |= bits;
+                    else {
+                        if (c->waves >= ACR_GEN1_CUSTOM_WAVES || !bits) {
+                            say_err(err, err_size, "wave must list placements (at most 4 waves)", c->id);
+                            return 0;
+                        }
+                        c->wave[c->waves++] = bits;
+                    }
+                }
+                else if (!strcmp(key, "break_sections") || !strcmp(key, "keep_sections")) {
+                    int v[ACR_GEN1_CUSTOM_BREAKS];
+                    const int n = read_numbers(&p, le, v, ACR_GEN1_CUSTOM_BREAKS);
+                    for (int i = 0; i < n; ++i) {
+                        if (key[0] == 'b') c->break_sec[c->break_secs++] = (int16_t)v[i];
+                        else c->keep_sec[c->keep_secs++] = (int16_t)v[i];
+                    }
+                }
+                else if (!strcmp(key, "add") || !strcmp(key, "add2")) {
+                    int v[6] = { 0, 0, 0, 0, 0, 0 };
+                    const int n = read_numbers(&p, le, v, 6);
+                    if (n < 4 || v[0] < 4 || v[0] > 63 || c->adds >= ACR_GEN1_CUSTOM_ADDS) {
+                        say_err(err, err_size, "add must be [placement, x, y, z, facing] (at most 14)", c->id);
+                        return 0;
+                    }
+                    c->add[c->adds].record = (uint8_t)v[0];
+                    c->add[c->adds].src = key[3] == '2';
+                    c->add[c->adds].x = v[1];
+                    c->add[c->adds].y = v[2];
+                    c->add[c->adds].z = v[3];
+                    c->add[c->adds].facing = (uint16_t)(v[4] & 4095);
+                    c->add[c->adds].ap = v[5] > 0 ? v[5] : 0;
+                    ++c->adds;
+                }
+                else if (!strcmp(key, "squad_card") || !strcmp(key, "squad_paint")) {
+                    int v[16];
+                    const int want = key[6] == 'c' ? 13 : 12;
+                    const int n = read_numbers(&p, le, v, 16);
+                    if (n != want) {
+                        say_err(err, err_size, want == 13 ? "squad_card needs the card's 13 build bytes"
+                                                          : "squad_paint needs 12 numbers (4 colours x RGB)", c->id);
+                        return 0;
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        const int x = v[i] < 0 ? 0 : v[i] > 255 ? 255 : v[i];
+                        if (want == 13) c->squad_card[i] = (uint8_t)x;
+                        else c->squad_paint[i] = (uint8_t)(x > 63 ? 63 : x);
+                    }
+                    if (want == 13) c->have_card = 1; else c->have_paint = 1;
+                }
+                else if (!strcmp(key, "squad")) {
+                    if (c->squad >= ACR_GEN1_MISSION_SQUAD || *p != '[') {
+                        say_err(err, err_size, "squad must be [\"AC\", \"PILOT\", hand, back_right, x, y, z, facing, \"PRESET\"] (at most 3)", c->id);
+                        return 0;
+                    }
+                    acr_gen1_custom_member *m = &c->member[c->squad];
+                    p = skip_space(p + 1, le);
+                    p = skip_space(read_string(p, le, m->ac, sizeof m->ac), le);
+                    if (p < le && *p == ',') p = skip_space(p + 1, le);
+                    p = skip_space(read_string(p, le, m->pilot, sizeof m->pilot), le);
+                    long v[6] = { 0, 0, 0, 0, 0, 0 };
+                    int n = 0;
+                    while (p < le && *p != '"' && *p != ']') {
+                        if ((*p >= '0' && *p <= '9') || *p == '-') {
+                            char *q;
+                            const long x = strtol(p, &q, 10);
+                            if (n < 6) v[n++] = x;
+                            p = q;
+                        } else ++p;
+                    }
+                    char preset[16] = "BALANCED";
+                    if (p < le && *p == '"') read_string(p, le, preset, sizeof preset);
+                    m->ai = 0;
+                    for (int k = 1; k < ACR_GEN1_AI_PRESETS; ++k)
+                        if (!strcmp(preset, acr_gen1_ai_preset_name(k))) m->ai = (uint8_t)k;
+                    if (!m->ac[0] || !m->pilot[0] || n < 5 || !m->ai) {
+                        say_err(err, err_size, "squad must be [\"AC\", \"PILOT\", hand, back_right, x, y, z, facing, \"PRESET\"]", m->ac);
+                        return 0;
+                    }
+                    m->hand = (uint8_t)(v[0] < 0 || v[0] > 255 ? 255 : v[0]);
+                    m->back_r = (uint8_t)(v[1] < 0 || v[1] > 255 ? 255 : v[1]);
+                    m->x = (int32_t)v[2]; m->y = (int32_t)v[3]; m->z = (int32_t)v[4];
+                    m->facing = (uint16_t)(v[5] & 4095);
+                    ++c->squad;
+                }
+                else if (!strcmp(key, "win")) {
+                    char w[24];
+                    read_string(p, le, w, sizeof w);
+                    have_win = 1;
+                    if (!strcmp(w, "destroy all")) c->win = ACR_GEN1_CUSTOM_WIN_ALL;
+                    else if (!strcmp(w, "destroy targets")) c->win = ACR_GEN1_CUSTOM_WIN_TARGETS;
+                    else { say_err(err, err_size, "win must be \"destroy all\" or \"destroy targets\"", w); return 0; }
+                }
+                else if (!strcmp(key, "targets")) {
+                    int v[ACR_GEN1_CUSTOM_TARGETS];
+                    const int n = read_numbers(&p, le, v, ACR_GEN1_CUSTOM_TARGETS);
+                    for (int i = 0; i < n; ++i)
+                        if (v[i] >= 4 && v[i] < 64) c->target[c->targets++] = (uint8_t)v[i];
+                }
+                else if (!strcmp(key, "pages")) {
+                    p = skip_space(p + 1, le);
+                    while (p < le && *p == '"' && c->pages < ACR_GEN1_MISSION_PAGES) {
+                        p = skip_space(read_string(p, le, c->page[c->pages++], ACR_GEN1_MISSION_TEXT), le);
+                        if (p < le && *p == ',') p = skip_space(p + 1, le);
+                    }
+                    in_pages = !(p < le && *p == ']');
+                }
+            }
+        }
+        line = next ? next + 1 : e;
+    }
+    if (!c->id[0] || !c->name[0]) { say_err(err, err_size, "no id or name", NULL); return 0; }
+    if (!acr_gen1_mission_own_map_ok(c->map)) {
+        say_err(err, err_size, "map must be a mission map (Master of Arena 0-19, Project Phantasma 50-66, Armored Core 101-160)", c->id);
+        return 0;
+    }
+    /* Project Phantasma's maps have no disc mission ACR can play (their units'
+     * rules aren't read): no layout, every own placement left out; the enemies
+     * come from `add` (Master of Arena units at our spots) and `squad`. */
+    if (!c->layout[0]) snprintf(c->layout, sizeof c->layout, c->map >= 20 ? "none" : "MOA-%02d", c->map);
+    if (c->map >= 20 && strcmp(c->layout, "none")) {
+        say_err(err, err_size, "a Project Phantasma map takes no layout (layout = \"none\")", c->layout);
+        return 0;
+    }
+    if (c->map >= 20 && !c->adds && !c->squad) {
+        say_err(err, err_size, "layout \"none\" needs enemies: add or squad", c->id);
+        return 0;
+    }
+    if (strcmp(c->layout, "none") && (strncmp(c->layout, "MOA-", 4) || atoi(c->layout + 4) != c->map)) {
+        say_err(err, err_size, "layout must be the same map's Master of Arena mission", c->layout);
+        return 0;
+    }
+    if (!have_win) { say_err(err, err_size, "no win", c->id); return 0; }
+    for (int k = 0; k < c->adds; ++k) {
+        const int from = c->add[k].src ? c->add_from2 : c->add_from;
+        if (from < 0 || from >= 20) {
+            say_err(err, err_size, c->add[k].src ? "add2 needs add_from2, a Master of Arena mission map (0-19)"
+                                                  : "add needs add_from, a Master of Arena mission map (0-19)", c->id);
+            return 0;
+        }
+    }
+    if (c->squad && !c->have_card) { say_err(err, err_size, "squad needs squad_card", c->id); return 0; }
+    if (c->win == ACR_GEN1_CUSTOM_WIN_TARGETS && !c->targets) {
+        say_err(err, err_size, "win is \"destroy targets\" but there are no targets", c->id);
+        return 0;
+    }
+    return 1;
+}
+
+int acr_gen1_custom_spec(const acr_gen1_custom *c, const char *base, size_t base_len, acr_gen1_mspec *out,
+                         char *err, size_t err_size) {
+    /* The layout's spec: its units' kinds and the player's drop. */
+    acr_gen1_mspec *layout = malloc(sizeof *layout);
+    if (!layout) return 0;
+    const int none = !strcmp(c->layout, "none");
+    if (none) memset(layout, 0, sizeof *layout);   /* no units of the map's own; the stage's start */
+    else if (!base || !acr_gen1_mspec_parse(base, base_len, layout, err, err_size)) {
+        if (!base) say_err(err, err_size, "no built-in spec for the layout", c->layout);
+        free(layout);
+        return 0;
+    }
+    /* The file's own rules, as spec events: the clock from the moment the
+     * player gets the controls (a failure at 0, as MoA's clocks), and the
+     * win. COM line 153 is the disc's "objective complete" line (box 200),
+     * as MoA's wins say it. */
+    static char json[4096];
+    int o = snprintf(json, sizeof json,
+                     "{\"format\":\"acg1-mission-spec/1\",\"game\":\"acr\",\"slot\":%d,\"name\":\"%s\","
+                     "\"detail\":\"full\",\"player\":{\"start\":{\"placement\":%d}},\"events\":[",
+                     c->map, c->id, c->start);
+    if (c->time_ticks)
+        o += snprintf(json + o, sizeof json - (size_t)o,
+                      "{\"id\":\"clock\",\"when\":{\"ticks_after_control\":0},\"once\":true,"
+                      "\"do\":[{\"start_timer\":{\"ticks\":%u,\"code\":256}}]},", (unsigned)c->time_ticks);
+    /* Breakable sections broken from the start (C3: map 4's crater). */
+    if (c->break_secs || c->keep_secs) {
+        o += snprintf(json + o, sizeof json - (size_t)o,
+                      "{\"id\":\"broken\",\"when\":{\"ticks_after_load\":0},\"once\":true,\"do\":[{\"break_sections\":[");
+        for (int i = 0; i < c->break_secs; ++i) o += snprintf(json + o, sizeof json - (size_t)o, "%s%d", i ? "," : "", c->break_sec[i]);
+        o += snprintf(json + o, sizeof json - (size_t)o, "]},{\"harden\":[");
+        for (int i = 0; i < c->keep_secs; ++i) o += snprintf(json + o, sizeof json - (size_t)o, "%s%d", i ? "," : "", c->keep_sec[i]);
+        o += snprintf(json + o, sizeof json - (size_t)o, "]}]},");
+    }
+    /* Waves: each once no enemy is left on the field (and after the wave
+     * before it), 2 s into the fight at the earliest. COM line 151 ("enemy
+     * reinforcements approaching" on the disc's list `guess`: the line MoA
+     * missions say as their late units come) is not used: the radar shows
+     * them. */
+    for (int w = 0; w < c->waves; ++w) {
+        o += snprintf(json + o, sizeof json - (size_t)o, "{\"id\":\"wave%d\",\"when\":{\"all\":[", w);
+        if (w) o += snprintf(json + o, sizeof json - (size_t)o, "{\"after_event\":\"wave%d\"},", w - 1);
+        else o += snprintf(json + o, sizeof json - (size_t)o, "{\"ticks_after_control\":44},");
+        o += snprintf(json + o, sizeof json - (size_t)o, "{\"field_left_le\":0}]},\"once\":true,\"do\":[{\"spawn\":[");
+        int first = 1;
+        for (int n = 4; n < 64; ++n)
+            if ((c->wave[w] >> n) & 1) { o += snprintf(json + o, sizeof json - (size_t)o, "%s%d", first ? "" : ",", n); first = 0; }
+        o += snprintf(json + o, sizeof json - (size_t)o, "]}]},");
+    }
+    /* What you defend: any one of them down fails the mission. */
+    if (c->defend) {
+        o += snprintf(json + o, sizeof json - (size_t)o, "{\"id\":\"lost\",\"when\":{\"any\":[");
+        int first = 1;
+        for (int n = 4; n < 64; ++n)
+            if ((c->defend >> n) & 1) {
+                o += snprintf(json + o, sizeof json - (size_t)o, "%s{\"destroyed\":[%d]}", first ? "" : ",", n);
+                first = 0;
+            }
+        o += snprintf(json + o, sizeof json - (size_t)o,
+                      "]},\"once\":true,\"do\":[{\"stop_timer\":true},{\"end\":\"failed\"}]},");
+    }
+    o += snprintf(json + o, sizeof json - (size_t)o, "{\"id\":\"win\",\"when\":");
+    if (c->win == ACR_GEN1_CUSTOM_WIN_ALL) o += snprintf(json + o, sizeof json - (size_t)o, "{\"all_destroyed\":true}");
+    else {
+        o += snprintf(json + o, sizeof json - (size_t)o, "{\"destroyed\":[");
+        for (int i = 0; i < c->targets; ++i) o += snprintf(json + o, sizeof json - (size_t)o, "%s%d", i ? "," : "", c->target[i]);
+        o += snprintf(json + o, sizeof json - (size_t)o, "]}");
+    }
+    o += snprintf(json + o, sizeof json - (size_t)o,
+                  ",\"once\":true,\"do\":[{\"stop_timer\":true},{\"message\":153,\"box\":200},{\"end\":\"complete\"}]}]}");
+    if (o >= (int)sizeof json) { say_err(err, err_size, "too many targets", c->id); free(layout); return 0; }
+    if (!acr_gen1_mspec_parse(json, (size_t)o, out, err, err_size)) { free(layout); return 0; }
+    memcpy(out->unit, layout->unit, sizeof out->unit);
+    out->units = layout->units;
+    out->no_start = layout->no_start;
+    /* the layout's breakables that stay where they are once broken (map 4's crater) */
+    out->stay_count = layout->stay_count;
+    memcpy(out->stays, layout->stays, sizeof out->stays);
+    out->smoke_wrecks = layout->smoke_wrecks;
+    out->wreck_smoke = layout->wreck_smoke;
+    if (!c->start) out->player_start = layout->player_start;
+    /* Borrowed units play as their own map's kind (its spec's), under type
+     * 100 + their type. Which types: the platform knows the placements; the
+     * kinds of every type of that map are carried over (they are few). */
+    for (int src = 0; src < 2; ++src) {
+        int any = 0;
+        for (int k = 0; k < c->adds; ++k) any |= c->add[k].src == src;
+        if (!any) continue;
+        const int from = src ? c->add_from2 : c->add_from;
+        const int type_add = src ? ACR_GEN1_CUSTOM_ADD_TYPE2 : ACR_GEN1_CUSTOM_ADD_TYPE;
+        size_t blen = 0;
+        const char *btext = acr_gen1_mspec_builtin("moa", from, &blen);
+        if (!btext || !acr_gen1_mspec_parse(btext, blen, layout, err, err_size)) {
+            if (!btext) say_err(err, err_size, "no built-in spec for add_from", c->id);
+            free(layout);
+            return 0;
+        }
+        for (int k = 0; k < layout->units && out->units < ACR_GEN1_MSPEC_UNITS; ++k) {
+            acr_gen1_mspec_unit u = layout->unit[k];
+            if (u.type >= ACR_GEN1_CUSTOM_ADD_TYPE) continue;
+            u.type = (uint8_t)(type_add + u.type);
+            if (u.role == ACR_GEN1_ROLE_TARGET) u.role = ACR_GEN1_ROLE_ENEMY;
+            out->unit[out->units++] = u;
+        }
+    }
+    out->leave_out = none ? ~(uint64_t)0 : c->leave_out | c->wrecked;   /* "none": every own placement out */
+    out->wrecked = c->wrecked;
+    out->no_late = 1;   /* the layout's script is dropped: nothing else would make its late units */
+    out->foe_damage = c->enemy_damage;
+    out->foe_impact = c->enemy_impact;
+    out->foe_reach = c->enemy_reach;
+    out->fence = c->fence;
+    out->ours = 1;
+    out->allies = c->allies;
+    out->later = c->later;
+    for (int w = 0; w < c->waves; ++w) out->later |= c->wave[w];
+    snprintf(out->name, sizeof out->name, "%s", c->name);
+    free(layout);
+    return 1;
+}
+
+void acr_gen1_custom_info(const acr_gen1_custom *c, acr_gen1_mission_info *m) {
+    memset(m, 0, sizeof *m);
+    snprintf(m->id, sizeof m->id, "%s", c->id);
+    snprintf(m->name, sizeof m->name, "%s", c->name);
+    snprintf(m->requester, sizeof m->requester, "%s", c->requester);
+    m->reward = c->reward;
+    m->map = c->map;
+    m->offered[0] = m->offered[1] = -1;
+    m->playable = 1;
+    m->custom = 1;
+    m->fog_start = c->fog_start;
+    m->fog_end = c->fog_end;
+    m->dust = c->dust;
+    m->music = c->music;
+    m->drop_intro = c->drop_intro;
+    m->kill_pay = c->kill_pay;
+    m->start_on = c->start_on;
+    for (int i = 0; i < 4; ++i) m->start_at[i] = c->start_at[i];
+    m->time_ms = (int32_t)((int64_t)c->time_ticks * 1000 / ACR_GEN1_CUSTOM_TICKS_PER_S);
+    m->pages = c->pages;
+    for (int k = 0; k < c->pages; ++k) memcpy(m->page[k], c->page[k], sizeof m->page[k]);
+    acr_gen1_custom_squad(c, m);
+}
+
+void acr_gen1_custom_squad(const acr_gen1_custom *c, acr_gen1_mission_info *m) {
+    m->squad = c->squad;
+    if (!c->squad) return;
+    /* The card's record order -> our slots (the card's part numbers are the
+     * game's, as ours are). A card keeps 0 for "no hand weapon" and 255 for
+     * the empty blade and back slots (moa_card_game_hand). */
+    const uint8_t *r = c->squad_card;
+    for (int k = 0; k < c->squad; ++k) {
+        uint8_t *p = m->squad_parts[k];
+        p[ACR_GEN1_SLOT_CORE] = r[0];
+        p[ACR_GEN1_SLOT_HEAD] = r[1];
+        p[ACR_GEN1_SLOT_ARMS] = r[2];
+        p[ACR_GEN1_SLOT_LEGS] = r[3];
+        p[ACR_GEN1_SLOT_HAND] = c->member[k].hand;
+        p[ACR_GEN1_SLOT_BLADE] = r[5];
+        p[ACR_GEN1_SLOT_BACK_L] = r[6];
+        p[ACR_GEN1_SLOT_BACK_R] = c->member[k].back_r;
+        p[ACR_GEN1_SLOT_FCS] = r[8];
+        p[ACR_GEN1_SLOT_GENERATOR] = r[9];
+        p[ACR_GEN1_SLOT_BOOSTER] = r[12];
+        if (r[2] >= 12 && r[2] != 255) p[ACR_GEN1_SLOT_HAND] = p[ACR_GEN1_SLOT_BLADE] = 255;   /* weapon arms */
+        m->squad_ai[k] = c->member[k].ai;
+        m->squad_at[k][0] = c->member[k].x;
+        m->squad_at[k][1] = c->member[k].y;
+        m->squad_at[k][2] = c->member[k].z;
+        m->squad_at[k][3] = c->member[k].facing;
+        snprintf(m->squad_ac[k], sizeof m->squad_ac[k], "%s", c->member[k].ac);
+        snprintf(m->squad_pilot[k], sizeof m->squad_pilot[k], "%s", c->member[k].pilot);
+    }
+    m->squad_options = (uint16_t)(r[10] | r[11] << 8);
+    m->squad_ap_pct = c->squad_ap;
+    m->squad_intro = c->squad_intro;
+    m->squad_damage_pct = c->squad_damage;
+    for (int k = 0; k < 4; ++k)
+        for (int j = 0; j < 3; ++j) m->squad_colours[k][j] = c->have_paint ? c->squad_paint[k * 3 + j] : 32;
+}
+
+/* ---- built in ---- */
+
+static int custom_file(int i) {
+    /* Built-in files named c<number>-...: the mission files, by their number
+     * (c2 before c10; the build lists them by name). */
+    int seen = 0, last = -1;
+    for (;;) {
+        int best = -1, best_n = 0;
+        for (int k = 0; k < acr_gen1_mspec_builtin_count(); ++k) {
+            const char *n = acr_gen1_mspec_builtin_name(k);
+            if (!n || n[0] != 'c' || n[1] < '0' || n[1] > '9') continue;
+            const int num = atoi(n + 1);
+            if (num > last && (best < 0 || num < best_n)) { best = k; best_n = num; }
+        }
+        if (best < 0) return -1;
+        if (seen++ == i) return best;
+        last = best_n;
+    }
+}
+
+int acr_gen1_custom_count(void) {
+    int n = 0;
+    while (custom_file(n) >= 0) ++n;
+    return n;
+}
+
+int acr_gen1_custom_get(int i, acr_gen1_custom *out) {
+    const int k = custom_file(i);
+    size_t len = 0;
+    const char *t = k >= 0 ? acr_gen1_mspec_builtin_at(k, &len) : NULL;
+    return t && acr_gen1_custom_parse(t, len, out, NULL, 0);
+}
+
+int acr_gen1_custom_find(const char *id, acr_gen1_custom *out) {
+    for (int i = 0; custom_file(i) >= 0; ++i)
+        if (acr_gen1_custom_get(i, out) && !strcmp(out->id, id)) return 1;
+    return 0;
+}
+
+int acr_gen1_custom_builtin_spec(const acr_gen1_custom *c, acr_gen1_mspec *out, char *err, size_t err_size) {
+    size_t len = 0;
+    const char *base = c->map < 20 ? acr_gen1_mspec_builtin("moa", c->map, &len) : NULL;
+    return acr_gen1_custom_spec(c, base, len, out, err, err_size);
+}
+
+int acr_gen1_custom_add_all(acr_gen1_mission_list *list) {
+    int added = 0;
+    acr_gen1_custom c;
+    for (int i = 0; custom_file(i) >= 0 && list->count < ACR_GEN1_MISSIONS_MAX; ++i)
+        if (acr_gen1_custom_get(i, &c)) {
+            acr_gen1_custom_info(&c, &list->m[list->count++]);
+            ++added;
+        }
+    return added;
+}

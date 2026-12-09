@@ -100,6 +100,16 @@ void missions_use_player(int who) {
 
 static acr_gen1_mission_record g_record;
 
+/* After a mission the player goes back to the main menu, not the mission
+ * list (owner, 2026-12-08: "completing a mission should take the player back
+ * to the main hub menu and not back into mission select menu. there should be
+ * some hub opening transition"). g_home_now: a mission without a report just
+ * ended, leave at once; g_home_open: this leave is the end of a mission, so
+ * the hub opens with its own transition (ui_transition_start 3). */
+static int g_home_now, g_home_open;
+int missions_take_home_now(void) { const int h = g_home_now; g_home_now = 0; if (h) g_home_open = 1; return h; }
+int missions_take_home_open(void) { const int h = g_home_open; g_home_open = 0; return h; }
+
 /* Which folder a mission belongs to, by its id. */
 static int folder_of(const acr_gen1_mission_info *m) {
     if (m->own) return MF_ACR;
@@ -334,6 +344,16 @@ void missions_init(const char *import_dir, acr_gen1_hangar *hangar, const acr_ge
     t = SDL_LoadFile(path, NULL);
     if (t) SDL_Log("missions: %d Project Phantasma missions", acr_gen1_missions_append(&M.list, t));
     SDL_free(t);
+    /* Our mission files on Project Phantasma's maps fly only with that disc
+     * imported (its maps under stages/50..66); without it they show greyed. */
+    for (int i = 0; i < M.list.count; ++i) {
+        acr_gen1_mission_info *m = &M.list.m[i];
+        if (!m->custom || m->map < 20) continue;
+        SDL_snprintf(path, sizeof path, "%s/stages/%02d/stage.toml", import_dir, m->map);
+        SDL_IOStream *f = SDL_IOFromFile(path, "rb");
+        if (f) SDL_CloseIO(f);
+        else m->playable = 0;
+    }
     for (int k = 0; k < 3; ++k) {
         SDL_snprintf(path, sizeof path, "%s/missions/report-%d.png", import_dir, 63 + k);
         M.report[k] = load_png(path);
@@ -393,6 +413,26 @@ uint16_t missions_foe_options(void) { return M.foe_options; }
 int missions_rule(void) { return M.fly.rule; }
 int missions_solo(void) { return !M.fly.own && acr_gen1_mission_map_ok(M.fly.map); }
 int missions_variant(void) { return M.fly.variant; }
+int missions_custom(void) { return M.fly.custom; }
+int missions_squad(void) { return M.fly.custom ? M.fly.squad : 0; }
+int missions_squad_intro(void) { return M.fly.custom && M.fly.squad && M.fly.squad_intro; }
+int missions_fog(float *start, float *end) {
+    if (!M.fly.custom || M.fly.fog_end <= M.fly.fog_start) return 0;
+    *start = (float)M.fly.fog_start; *end = (float)M.fly.fog_end;
+    return 1;
+}
+int missions_dust(void) { return M.fly.custom && M.fly.dust; }
+int missions_music(void) { return M.fly.custom ? M.fly.music : -1; }
+const char *missions_fly_name(void) { return M.fly.name; }
+void missions_squad_scale(int *ap_pct, int *damage_pct) {
+    *ap_pct = M.fly.custom && M.fly.squad_ap_pct ? M.fly.squad_ap_pct : 100;
+    *damage_pct = M.fly.custom && M.fly.squad_damage_pct ? M.fly.squad_damage_pct : 100;
+}
+int missions_squad_spot(int k, int32_t at[4]) {
+    if (!M.fly.custom || k < 0 || k >= M.fly.squad) return 0;
+    memcpy(at, M.fly.squad_at[k], sizeof M.fly.squad_at[k]);
+    return 1;
+}
 int32_t missions_extra_ms(void) { return M.fly.extra_ms; }
 
 const char *missions_radio(int event) {
@@ -438,6 +478,15 @@ static int prepare_sortie(void) {
     SDL_snprintf(g->name[0], sizeof g->name[0], "%s / %s", M.h->ac_name, M.h->pilot_name);
     if (m->foe_ac[0]) SDL_snprintf(g->name[1], sizeof g->name[1], "%s / %s", m->foe_ac, m->foe_pilot);
     else SDL_strlcpy(g->name[1], m->foe_pilot[0] ? m->foe_pilot : "OPPONENT", sizeof g->name[1]);
+    /* A mission file's squad (acr_gen1_custom.h): enemy ACs 1..3 from the
+     * file's AI Battle card, each with its own weapons, names and pilot. */
+    for (int k = 0; m->custom && k < m->squad && k < 3; ++k) {
+        for (int s = 0; s < SLOT_COUNT; ++s) g->parts[1 + k][s] = m->squad_parts[k][s];
+        memcpy(g->colours[1 + k], m->squad_colours, sizeof g->colours[1 + k]);
+        SDL_snprintf(g->name[1 + k], sizeof g->name[1 + k], "%s / %s", m->squad_ac[k], m->squad_pilot[k]);
+        acr_gen1_ai_preset(k == 0 ? &g->ai : &g->pair_ai[k - 1], m->squad_ai[k]);
+    }
+    if (m->custom && m->squad) M.foe_options = m->squad_options;
     M.fight_row = M.cur;
     M.fly_offered = story_offers(m);
     M.chained = 0;
@@ -479,6 +528,15 @@ int missions_launch_variant(const char *id, int variant) {
 
 const char *missions_fly_id(void) { return M.fly.id; }
 
+static int g_kills;
+void missions_set_kills(int kills) { g_kills = kills < 0 ? 0 : kills; }
+int missions_drop_intro(void) { return M.fly.drop_intro; }
+int missions_start_at(int32_t at[4]) {
+    if (!M.fly.start_on) return 0;
+    for (int i = 0; i < 4; ++i) at[i] = M.fly.start_at[i];
+    return 1;
+}
+
 int missions_fight_over(int result, int32_t ap_left, int32_t ap_max, int32_t ammo_cost, int bonus) {
     const acr_gen1_mission_info *m = &M.fly;
     const int success = result == 1;
@@ -496,8 +554,13 @@ int missions_fight_over(int result, int32_t ap_left, int32_t ap_max, int32_t amm
         const int32_t price = M.h && M.cat ? acr_gen1_mission_ac_price(M.h, M.cat) : 0;
         const int32_t repair = acr_gen1_mission_repair_cost(ap_max, ap_left, price);
         /* A variant's bonus is its special addition (success only, as the game's). */
-        if (M.h) acr_gen1_mission_settle(M.h, &M.rep, success, m->reward, bonus ? m->bonus : 0, ammo_cost, repair, 0);
+        /* Our mission files' pay per kill (kill_pay): the special addition,
+         * on a success as the game's own additions are. */
+        const int32_t kill_pay = m->kill_pay > 0 ? m->kill_pay * g_kills : 0;
+        if (kill_pay) SDL_Log("missions: %s: %d kill(s) x %d C = %d C special addition", m->id, g_kills, (int)m->kill_pay, (int)kill_pay);
+        if (M.h) acr_gen1_mission_settle(M.h, &M.rep, success, m->reward, (bonus ? m->bonus : 0) + kill_pay, ammo_cost, repair, 0);
     }
+    g_kills = 0;
     /* The Final Mission after Enter Factory is booked on Enter Factory (the
      * menu's T+0 is still 18). */
     const char *booked = M.chained ? "MOA-18" : m->id;
@@ -531,6 +594,7 @@ int missions_fight_over(int result, int32_t ap_left, int32_t ap_max, int32_t amm
         M.screen = MS_REPORT;
     }
     if (M.screen != MS_ENDING) missions_mail_check();
+    if (M.screen == MS_LIST) g_home_now = 1;   /* no report to show: straight back to the main menu */
     refresh_folder(back_to);
     M.chained = 0;
     return 1;
@@ -666,13 +730,14 @@ static missions_command input(garage_action a) {
         M.screen = MS_LIST;
         return MC_SORTIE;
     case MS_ENDING:
-        if (a == GA_OK && M.ending_ms >= ENDING_MIN_MS) ending_done();
+        if (a == GA_OK && M.ending_ms >= ENDING_MIN_MS) { ending_done(); g_home_open = 1; return MC_LEAVE; }
         return MC_NONE;
     case MS_REPORT:
         if (a != GA_OK && a != GA_CANCEL) return MC_NONE;
         if (M.report_ms < 46 * 1000 / 30) { M.report_ms = 46 * 1000 / 30; M.snd = -3; return MC_NONE; }   /* show it all */
         M.screen = MS_LIST;
-        return MC_NONE;
+        g_home_open = 1;
+        return MC_LEAVE;   /* back to the main menu (owner, 2026-12-08), not the mission list */
     }
     return MC_NONE;
 }
@@ -878,6 +943,7 @@ static void draw_brief(float hud_w) {
                          acr_gen1_mission_variant_name(m->briefed ? m->briefed : 1));
             acr_hud_text(x, y, line, DIM);
         }
+        else if (m->custom) acr_hud_text(x, y, "ARMORED-CORER MISSION.", DIM);
         else {
             acr_hud_text(x, y, SDL_strncmp(m->id, "PP-", 3) == 0 ? "FROM YOUR PROJECT PHANTASMA DISC."
                                                          : "FROM YOUR MASTER OF ARENA DISC.", DIM);

@@ -69,6 +69,14 @@ typedef struct acr_gen1_breakable {
     uint8_t  stays;               /* broken, its area stays where it is, solid (set by a mission spec: map 1's
                                      hull pieces, whose wreck is the same model in the same box, 0x800A50BC) */
     int32_t  offset[3];           /* where its area is put (moved away once broken, unless it stays) */
+    /* Its wreck (data +0x10, the breaking routine 0x800A2A30): the area the
+     * importer added for the model it becomes (gimmicks.txt "<wreck area>"),
+     * valid when has_wreck (none: imports from before 2026-12-07). Kept far
+     * below until it breaks, then put in place while the whole area goes
+     * (map 4's crater). */
+    uint8_t  has_wreck;
+    int16_t  wreck_area;
+    int32_t  wreck_offset[3];
 } acr_gen1_breakable;
 /* A breakable that broke, for the caller: its line to show, and the
  * mission hook to call (kind 9). */
@@ -230,6 +238,8 @@ void acr_gen1_ships_tick(acr_gen1_gimmicks *g, int32_t (*move)[3]);
 /* 1 if p (game axes) is over ship s's box across (x / z). */
 int  acr_gen1_ship_over(const acr_gen1_ship *s, const int32_t p[3], int32_t radius);
 
+/* Damage to breakable i (as a hit on it): 1 when this broke it. */
+int  acr_gen1_breakable_damage(acr_gen1_gimmicks *g, int i, int32_t damage);
 /* Index of the breakable on game area `game_area`, or -1. */
 int  acr_gen1_breakable_find(const acr_gen1_gimmicks *g, int game_area);
 

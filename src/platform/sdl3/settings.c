@@ -4,6 +4,7 @@
 #include "battle_hud.h"
 #include "hud_look.h"
 #include "ui_style.h"
+#include "gen2_ac.h"
 
 #include <SDL3/SDL.h>
 
@@ -14,15 +15,20 @@
 #define WHITE UI_WHITE
 #define DIM UI_DIM
 #define HILITE UI_HILITE
+/* The hint line under the rows: the footer's message yellow (2026-12-07:
+ * UI_DIM grey could hardly be read on the panel at 480 lines). */
+#define HINT 0xff, 0xd2, 0x7a
 
 /* The standard settings, in one place (2026-11-30: the list here was two
  * values short of the struct, so a copy that had never had MAP SIDE changed
  * started on the old mirrored maps while SETTINGS showed "standard" as AS ON
  * DISC; two such copies fell out of step online at the first check). */
-#define SETTINGS_STANDARD { .fullscreen = 0, .window = 1, .hud_wide = 0, .smooth_anim = 1, \
-    .fx_volume = 7, .menu_volume = 7, .music_volume = 7, .ai_utility = 0, .ai_style = 0, \
-    .gen2_test = 0, .world_mirror = 1, .hud_color = HUD_LOOK_GREEN, \
-    .lock_sight = HUD_LOOK_SIGHT_SMALL, .msaa = 2, .autosave = 1 }
+/* 2026-12-08: VISUALS UPGRADED (every GRAPHICS look on) is the standard, owner's ask. */
+#define SETTINGS_STANDARD { .fullscreen = 0, .window = 1, .hud_wide = 0, .smooth_anim = 1,                       \
+    .fx_volume = 7, .menu_volume = 7, .music_volume = 7, .world_mirror = 1,                                      \
+    .hud_color = HUD_LOOK_GREEN, .lock_sight = HUD_LOOK_SIGHT_SMALL, .autosave = 1, .antialias = 1,              \
+    .visuals = 1, .ac_lighting = 1, .flash_lights = 1, .glow = 1, .shadows = 1, .contrails = 1,                  \
+    .landing_dust = 1, .boost_dust = 1, .damage_smoke = 1, .splashes = 1, .heat_haze = 1, .fight_intro = 1 }
 game_settings g_settings = SETTINGS_STANDARD;
 
 static const int k_sizes[SETTINGS_WINDOW_SIZES][2] = {
@@ -35,12 +41,26 @@ void settings_window_size(int index, int *w, int *h) {
     *h = k_sizes[index][1];
 }
 
-static int g_effective_msaa = -1, g_startup_msaa = -1;
-int settings_msaa_samples(int index) {
-    static const int samples[SETTINGS_MSAA_MODES] = { 0, 2, 4, 8 };
-    return samples[index >= 0 && index < SETTINGS_MSAA_MODES ? index : 2];
+static const int k_render_h[SETTINGS_RENDER_SCALES] = { 0, 1080, 720, 480 };
+static const int k_cap_fps[SETTINGS_FRAME_CAPS] = { 0, 60, 30 };
+
+int settings_render_height(int render_scale) {
+    return render_scale >= 0 && render_scale < SETTINGS_RENDER_SCALES ? k_render_h[render_scale] : 0;
 }
-void settings_set_effective_msaa(int requested, int samples) { g_startup_msaa = requested; g_effective_msaa = samples; }
+
+int settings_frame_cap_fps(int frame_cap) {
+    return frame_cap >= 0 && frame_cap < SETTINGS_FRAME_CAPS ? k_cap_fps[frame_cap] : 0;
+}
+
+/* VISUALS (2026-12-08): one row for every look beyond the disc's. To give
+ * one of them its own row again (say one turns out costly on some machine),
+ * take it out of this list and back into the page (docs/GRAPHICS.md). */
+void settings_visuals(void) {
+    game_settings *s = &g_settings;
+    const int v = s->visuals ? 1 : 0;
+    s->ac_lighting = s->flash_lights = s->glow = s->shadows = s->contrails = v;
+    s->landing_dust = s->boost_dust = s->damage_smoke = s->splashes = s->heat_haze = v;
+}
 
 void settings_defaults(void) {
     const game_settings d = SETTINGS_STANDARD;
@@ -56,7 +76,6 @@ static void file_path(char *out, size_t size) {
     SDL_snprintf(out, size, "%ssettings.toml", pref ? pref : "");
     SDL_free(pref);
 }
-
 
 void settings_load(void) {
     char path[1200];
@@ -76,22 +95,34 @@ void settings_load(void) {
      * brain in each opponent's own disc style. A settings.toml that still has
      * those lines is ignored there, so an old ai_utility = 1 can't stick. */
     s->gen2_test = settings_value(t, "gen2_test_opponent", s->gen2_test, 0, 2);
+    s->gen2_opponent = settings_value(t, "gen2_opponent", s->gen2_opponent, 0, 71);   /* ACR_GEN2_ROSTER_MAX - 1 */
     /* "maps_as_on_disc", not the older "map_side": until 2026-11-30 every visit to
      * SETTINGS wrote map_side = 0 (the short list above), so that line says
      * nothing about what the player chose and is no longer read. */
     s->world_mirror = settings_value(t, "maps_as_on_disc", s->world_mirror, 0, 1);
     s->hud_color = settings_value(t, "hud_color", s->hud_color, 0, HUD_LOOK_COLORS - 1);
     s->lock_sight = settings_value(t, "lock_sight", s->lock_sight, 0, HUD_LOOK_SIGHTS - 1);
-    s->msaa = settings_value(t, "antialiasing", s->msaa, 0, SETTINGS_MSAA_MODES - 1);
     s->autosave = settings_value(t, "auto_save", s->autosave, 0, 1);
+    s->render_scale = settings_value(t, "render_scale", s->render_scale, 0, SETTINGS_RENDER_SCALES - 1);
+    s->antialias = settings_value(t, "anti_aliasing", s->antialias, 0, 1);
+    s->frame_cap = settings_value(t, "frame_rate", s->frame_cap, 0, SETTINGS_FRAME_CAPS - 1);
+    /* VISUALS (2026-12-08). The older one-a-look lines (ac_lighting, glow,
+     * shadows, ... heat_haze) are no longer read: every visit to SETTINGS
+     * wrote them all as 0 while 0 was the standard, so they say nothing about
+     * what the player chose, and reading them would keep almost every older
+     * copy on the original look. Such a file loads as UPGRADED. */
+    s->visuals = settings_value(t, "visuals", s->visuals, 0, 1);
+    s->fight_intro = settings_value(t, "fight_intro", s->fight_intro, 0, 1);
 #if !ACR_GEN2
     s->gen2_test = 0;   /* release gate: Gen 2 test AC hidden */
+    s->gen2_opponent = 0;
 #endif
     SDL_free(t);
+    settings_visuals();
 }
 
 int settings_save(void) {
-    char path[1200], text[1800];
+    char path[1200], text[3600];
     file_path(path, sizeof path);
     int w, h;
     settings_window_size(g_settings.window, &w, &h);
@@ -108,30 +139,38 @@ int settings_save(void) {
         "maps_as_on_disc  = %d   # 1 maps as on the discs (standard), 0 the old mirrored maps (before 2026-11-29)\n"
         "hud_color        = %d   # fight HUD colour in place of green: 0 green, 1 cyan, 2 blue, 3 purple, 4 pink, 5 white\n"
         "lock_sight       = %d   # FCS lock sight: 0 small (the game's), 1 medium, 2 large (thicker inward, same lock area)\n"
-        "antialiasing     = %d   # 0 off, 1 2x, 2 4x, 3 8x (restart)\n"
-        "auto_save        = %d   # 1 the game saves by itself, 0 only DATA > SAVE writes the save\n",
+        "auto_save        = %d   # 1 the game saves by itself, 0 only DATA > SAVE writes the save\n"
+        "render_scale     = %d   # 3D resolution: 0 full, 1 1080, 2 720, 3 480 lines at most (menus and HUD stay full)\n"
+        "anti_aliasing    = %d   # 1 on, 0 off (from the next start)\n"
+        "frame_rate       = %d   # 0 the screen's own, 1 60 at most, 2 30 at most\n"
+        "visuals          = %d   # 1 upgraded (disc lighting, flash lights, glow, AC shadows, contrails, dust, smoke, splashes, heat haze), 0 original (none of them)\n"
+        "fight_intro      = %d   # 1 a skippable intro before READY (Arena, VS), 0 straight to READY\n"
+        "gen2_opponent    = %d   # GEN 2 TEST's AC2 opponent: its place in the import's gen2/ac2/acs.toml (0 the test AC)\n",
         g_settings.fullscreen, g_settings.window, w, h, g_settings.hud_wide, g_settings.smooth_anim,
         g_settings.fx_volume, g_settings.menu_volume, g_settings.music_volume, g_settings.gen2_test,
-        g_settings.world_mirror, g_settings.hud_color, g_settings.lock_sight, g_settings.msaa, g_settings.autosave);
+        g_settings.world_mirror, g_settings.hud_color, g_settings.lock_sight, g_settings.autosave,
+        g_settings.render_scale, g_settings.antialias, g_settings.frame_cap, g_settings.visuals, g_settings.fight_intro, g_settings.gen2_opponent);
     return n > 0 && n < (int)sizeof text && SDL_SaveFile(path, text, (size_t)n);
 }
 
 /* ---- the page ---- */
 
-enum { V_FULLSCREEN, V_WINDOW, V_HUD, V_HUD_COLOR, V_SIGHT, V_ANIM, V_MIRROR, V_MSAA, V_COUNT };
+enum { V_FULLSCREEN, V_WINDOW, V_HUD, V_HUD_COLOR, V_SIGHT, V_ANIM, V_MIRROR, V_SCALE, V_AA, V_FPS, V_COUNT };
 enum { A_FIGHT, A_MENU, A_MUSIC, A_COUNT };
+/* GRAPHICS (2026-12-07, docs/GRAPHICS.md; one VISUALS row since 2026-12-08) */
+enum { G_VISUALS, G_INTRO, G_COUNT };
 #ifndef ACR_GEN2
 #define ACR_GEN2 0
 #endif
 /* Page 2 (SETTINGS_PAGE_AI): AI BRAIN and AI STYLE were taken off
  * (2026-12-03); what's left is TEST OPPONENT (Gen 2 test AC), only with the
  * ACR_GEN2 build option. Gen 1 builds don't list the page at all (garage.c). */
-enum { I_GEN2, I_ALL };
+enum { I_GEN2, I_GEN2_AC, I_ALL };   /* [Gen2] TEST OPPONENT, GEN 2 OPPONENT (roadmap step 2) */
 #define I_COUNT (ACR_GEN2 ? I_ALL : 0)
 
 static int rows(const settings_ui *ui) {
-    return (ui->page == SETTINGS_PAGE_AI ? I_COUNT : ui->page ? A_COUNT : V_COUNT) + 2;   /* + STANDARD, BACK */
-}   /* + STANDARD, BACK */
+    return (ui->page == SETTINGS_PAGE_GRAPHICS ? G_COUNT : ui->page == SETTINGS_PAGE_AI ? I_COUNT : ui->page ? A_COUNT : V_COUNT) + 2;   /* + STANDARD, BACK */
+}
 
 void settings_open(settings_ui *ui, int page) {
     memset(ui, 0, sizeof *ui);
@@ -155,11 +194,24 @@ static void change(settings_ui *ui, int dir) {
         case V_SIGHT: s->lock_sight = (s->lock_sight + dir + HUD_LOOK_SIGHTS) % HUD_LOOK_SIGHTS; break;
         case V_ANIM: s->smooth_anim = !s->smooth_anim; break;
         case V_MIRROR: s->world_mirror = !s->world_mirror; break;
-        case V_MSAA: s->msaa = (s->msaa + dir + SETTINGS_MSAA_MODES) % SETTINGS_MSAA_MODES; break;
+        case V_SCALE: s->render_scale = (s->render_scale + dir + SETTINGS_RENDER_SCALES) % SETTINGS_RENDER_SCALES; break;
+        case V_AA: s->antialias = !s->antialias; break;
+        case V_FPS: s->frame_cap = (s->frame_cap + dir + SETTINGS_FRAME_CAPS) % SETTINGS_FRAME_CAPS; break;
         default: return;
         }
     } else if (ui->page == SETTINGS_PAGE_AI) {
-        s->gen2_test = (s->gen2_test + dir + 3) % 3;
+        if (ui->cur == I_GEN2_AC) {
+            const int n = gen2_roster_count() > 0 ? gen2_roster_count() : 1;
+            s->gen2_opponent = (s->gen2_opponent + dir + n) % n;
+        } else {
+            s->gen2_test = (s->gen2_test + dir + 3) % 3;
+        }
+    } else if (ui->page == SETTINGS_PAGE_GRAPHICS) {
+        switch (ui->cur) {
+        case G_VISUALS: s->visuals = !s->visuals; settings_visuals(); break;
+        case G_INTRO: s->fight_intro = !s->fight_intro; break;
+        default: return;
+        }
     } else {
         int *v = ui->cur == A_FIGHT ? &s->fx_volume : ui->cur == A_MENU ? &s->menu_volume : &s->music_volume;
         *v = SDL_clamp(*v + dir, 0, 10);
@@ -184,12 +236,18 @@ int settings_input(settings_ui *ui, garage_action a) {
         const game_settings d = SETTINGS_STANDARD;
         if (ui->page == SETTINGS_PAGE_AI) {
             g_settings.gen2_test = d.gen2_test;
+            g_settings.gen2_opponent = d.gen2_opponent;
+        } else if (ui->page == SETTINGS_PAGE_GRAPHICS) {
+            g_settings.visuals = d.visuals;
+            settings_visuals();
+            g_settings.fight_intro = d.fight_intro;
         } else if (ui->page == 0) {
             g_settings.fullscreen = d.fullscreen; g_settings.window = d.window;
             g_settings.hud_wide = d.hud_wide; g_settings.smooth_anim = d.smooth_anim;
             g_settings.world_mirror = d.world_mirror;
             g_settings.hud_color = d.hud_color; g_settings.lock_sight = d.lock_sight;
-            g_settings.msaa = d.msaa;
+            g_settings.render_scale = d.render_scale; g_settings.antialias = d.antialias;
+            g_settings.frame_cap = d.frame_cap;
         } else {
             g_settings.fx_volume = d.fx_volume; g_settings.menu_volume = d.menu_volume; g_settings.music_volume = d.music_volume;
         }
@@ -236,24 +294,39 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
     const float w = 460, lx = hud_w * 0.5f - w * 0.5f;
     const int n = rows(ui), values = n - 2;
     ui_back(hud_w);
-    ui_header(hud_w, "SYSTEM", ui->page == SETTINGS_PAGE_AI ? "TEST OPPONENT" : ui->page ? "SOUND" : "DISPLAY", NULL);
-    ui_panel(lx, 40, w, 50 + n * 22.0f);
-    static const char *const k_video[V_COUNT] = { "DISPLAY", "WINDOW SIZE", "FIGHT HUD", "HUD COLOR", "LOCK SIGHT", "ANIMATION", "MAP SIDE", "ANTI-ALIASING" };
+    ui_header(hud_w, "SYSTEM", ui->page == SETTINGS_PAGE_GRAPHICS ? "GRAPHICS" : ui->page == SETTINGS_PAGE_AI ? "TEST OPPONENT" : ui->page ? "SOUND" : "DISPLAY", NULL);
+    /* DISPLAY has 10 rows (2026-12-07): a little closer together, so the
+     * HUD sample still fits above the bottom bezel at 480 lines */
+    const float step = ui->page == 0 ? 20.0f : 22.0f;
+    ui_panel(lx, 40, w, 50 + n * step);
+    static const char *const k_video[V_COUNT] = { "DISPLAY", "WINDOW SIZE", "FIGHT HUD", "HUD COLOR", "LOCK SIGHT", "ANIMATION", "MAP SIDE",
+                                                  "3D RESOLUTION", "ANTI-ALIASING", "FRAME RATE" };
     static const char *const k_audio[A_COUNT] = { "FIGHT SOUNDS", "MENU SOUNDS", "MUSIC" };
-    static const char *const k_ai[I_ALL] = { "TEST OPPONENT" };
+    static const char *const k_ai[I_ALL] = { "TEST OPPONENT", "GEN 2 OPPONENT" };
+    static const char *const k_gfx[G_COUNT] = { "VISUALS", "FIGHT INTRO" };
     char line[64];
     for (int r = 0; r < n; ++r) {
-        const float y = 56 + r * 22.0f;
+        const float y = 56 + r * step;
         const int sel = r == ui->cur;
         if (sel) ui_select(lx + 8, y - 4, w - 16, 16);
-        const char *label = r < values ? (ui->page == SETTINGS_PAGE_AI ? k_ai[r] : ui->page ? k_audio[r] : k_video[r])
+        const char *label = r < values ? (ui->page == SETTINGS_PAGE_GRAPHICS ? k_gfx[r] : ui->page == SETTINGS_PAGE_AI ? k_ai[r] : ui->page ? k_audio[r] : k_video[r])
                                        : r == values ? "STANDARD SETTINGS" : "BACK";
         acr_hud_text(lx + 16, y, label, sel ? 0xff : 0xe4, sel ? 0xec : 0xe0, sel ? 0xc8 : 0xd4);
         if (r >= values) continue;
         const char *value = line;
         if (ui->page == SETTINGS_PAGE_AI) {
-            SDL_snprintf(line, sizeof line, "< %s >", g_settings.gen2_test == 2 ? "GEN 2 TEST AC, AI" : g_settings.gen2_test ? "GEN 2 TEST AC, STILL" : "GEN 1");
+            if (r == I_GEN2_AC) SDL_snprintf(line, sizeof line, "< %s >", gen2_roster_name(g_settings.gen2_opponent));
+            else SDL_snprintf(line, sizeof line, "< %s >", g_settings.gen2_test == 2 ? "GEN 2 TEST AC, AI" : g_settings.gen2_test ? "GEN 2 TEST AC, STILL" : "GEN 1");
             acr_hud_text(lx + 160, y, line, sel ? 0xff : 0xe4, sel ? 0xec : 0xe0, sel ? 0xc8 : 0xd4);
+            continue;
+        }
+        if (ui->page == SETTINGS_PAGE_GRAPHICS) {
+            switch (r) {
+            case G_VISUALS: value = g_settings.visuals ? "< UPGRADED >" : "< ORIGINAL >"; break;
+            case G_INTRO: value = g_settings.fight_intro ? "< ON >" : "< OFF >"; break;
+            default: value = ""; break;
+            }
+            acr_hud_text(lx + 220, y, value, sel ? 0xff : 0xe4, sel ? 0xec : 0xe0, sel ? 0xc8 : 0xd4);
             continue;
         }
         if (ui->page) {
@@ -275,40 +348,55 @@ void settings_draw(settings_ui *ui, float hud_w, int elapsed_ms) {
         case V_HUD_COLOR: SDL_snprintf(line, sizeof line, "< %s >", hud_look_color_name(g_settings.hud_color)); break;
         case V_SIGHT: SDL_snprintf(line, sizeof line, "< %s >", hud_look_sight_name(g_settings.lock_sight)); break;
         case V_MIRROR: value = g_settings.world_mirror ? "< AS ON DISC >" : "< OLD MIRROR >"; break;
-        case V_MSAA: {
-            const int samples = settings_msaa_samples(g_settings.msaa);
-            if (samples) SDL_snprintf(line, sizeof line, "< %dX MSAA >", samples);
-            else value = "< OFF >";
+        case V_SCALE: {
+            const int rh = settings_render_height(g_settings.render_scale);
+            if (rh) SDL_snprintf(line, sizeof line, "< %dP >", rh);
+            else value = "< FULL >";
+            break;
+        }
+        case V_AA: value = g_settings.antialias ? "< ON >" : "< OFF >"; break;
+        case V_FPS: {
+            const int f = settings_frame_cap_fps(g_settings.frame_cap);
+            if (f) SDL_snprintf(line, sizeof line, "< %d >", f);
+            else value = "< SCREEN'S OWN >";
             break;
         }
         default: value = g_settings.smooth_anim ? "< SMOOTH >" : "< STEPPED >"; break;
         }
         acr_hud_text(lx + 220, y, value, sel ? 0xff : 0xe4, sel ? 0xec : 0xe0, sel ? 0xc8 : 0xd4);
     }
-    const float fy = 56 + n * 22.0f + 6;
+    const float fy = 56 + n * step + 6;
     ui_footer(hud_w, "UP/DOWN CHOOSE   LEFT/RIGHT CHANGE   B BACK (SAVED)", ui->message_ms > 0 ? ui->message : NULL);
+    if (ui->page == SETTINGS_PAGE_AI && ui->cur == I_GEN2_AC && I_COUNT)
+        acr_hud_text(lx + 16, fy, gen2_roster_count() > 1 ? "GEN 2 TEST AND THE GEN 2 TEST AC: WHICH AC2 BUILD YOU FIGHT."
+                                                          : "ONLY THE TEST AC: RE-IMPORT THE ARMORED CORE 2 DISC FOR MORE.", HINT);
     if (ui->page == SETTINGS_PAGE_AI && ui->cur == I_GEN2 && I_COUNT)
         acr_hud_text(lx + 16, fy, g_settings.gen2_test == 2 ? "AC TEST: AC2 TEST AC FLOWN BY THE AI, AC2 MOVEMENT."
                                  : g_settings.gen2_test ? "AC TEST: AC2 TEST AC AS A STILL TARGET."
-                                                             : "AC TEST: THE USUAL GEN 1 OPPONENT.", DIM);
-    if (ui->page == 0) hud_sample(hud_w * 0.5f - 125, 40 + 50 + n * 22.0f + 10);
-    if (ui->page == 0 && ui->cur == V_HUD_COLOR)
-        acr_hud_text(lx + 16, fy, "HUD COLOR: IN PLACE OF THE HUD'S GREEN. RED STAYS RED.", DIM);
-    else if (ui->page == 0 && ui->cur == V_SIGHT)
-        acr_hud_text(lx + 16, fy, "LOCK SIGHT: THICKER INWARD. THE LOCK AREA IS THE SAME.", DIM);
-    else if (ui->page == 0 && ui->cur == V_MIRROR)
-        acr_hud_text(lx + 16, fy, "MAP SIDE: FROM THE NEXT FIGHT OR STAGE LOADED.", DIM);
-    else if (ui->page == 0 && ui->cur == V_MSAA) {
-        const int samples = settings_msaa_samples(g_settings.msaa);
-        const char *state = g_effective_msaa < 0 ? "ACTIVE UNKNOWN" :
-            g_effective_msaa == samples ? "ACTIVE" : samples != g_startup_msaa ? "RESTART TO APPLY" : "DRIVER FALLBACK ACTIVE";
-        SDL_snprintf(line, sizeof line, "%s", state);
-        acr_hud_text(lx + 16, fy, line, DIM);
-        if (g_effective_msaa >= 0) {
-            SDL_snprintf(line, sizeof line, "CURRENT SAMPLES: %d", g_effective_msaa);
-            acr_hud_text(lx + 16, fy + 12, line, DIM);
+                                                             : "AC TEST: THE USUAL GEN 1 OPPONENT.", HINT);
+    if (ui->page == SETTINGS_PAGE_GRAPHICS && ui->cur == G_VISUALS) {
+        if (g_settings.visuals) {
+            acr_hud_text(lx + 16, fy, "UPGRADED: STAGE LIGHT ON ACS, FLASH LIGHTS, GLOW,", HINT);
+            acr_hud_text(lx + 16, fy + 14, "AC SHADOWS, CONTRAILS, DUST, SMOKE, SPLASHES, HAZE.", HINT);
+        } else {
+            acr_hud_text(lx + 16, fy, "ORIGINAL: NO EXTRA EFFECTS, ROUND SHADOWS, ONE LIGHT.", HINT);
         }
     }
+    if (ui->page == SETTINGS_PAGE_GRAPHICS && ui->cur == G_INTRO)
+        acr_hud_text(lx + 16, fy, "ARENA AND VS: A SHORT INTRO BEFORE READY. A SKIPS.", HINT);
+    if (ui->page == 0) hud_sample(hud_w * 0.5f - 125, 40 + 50 + n * step + 10);
+    if (ui->page == 0 && ui->cur == V_HUD_COLOR)
+        acr_hud_text(lx + 16, fy, "HUD COLOR: IN PLACE OF THE HUD'S GREEN. RED STAYS RED.", HINT);
+    else if (ui->page == 0 && ui->cur == V_SIGHT)
+        acr_hud_text(lx + 16, fy, "LOCK SIGHT: THICKER INWARD. THE LOCK AREA IS THE SAME.", HINT);
+    else if (ui->page == 0 && ui->cur == V_SCALE)
+        acr_hud_text(lx + 16, fy, "3D RESOLUTION: LOWER IS FASTER. HUD STAYS SHARP.", HINT);
+    else if (ui->page == 0 && ui->cur == V_AA)
+        acr_hud_text(lx + 16, fy, "ANTI-ALIASING: FROM THE NEXT START. OFF IS FASTER.", HINT);
+    else if (ui->page == 0 && ui->cur == V_FPS)
+        acr_hud_text(lx + 16, fy, "FRAME RATE: 60 OR 30 SAVES BATTERY. SAME FIGHT SPEED.", HINT);
+    else if (ui->page == 0 && ui->cur == V_MIRROR)
+        acr_hud_text(lx + 16, fy, "MAP SIDE: FROM THE NEXT FIGHT OR STAGE LOADED.", HINT);
     else if (ui->page == 0 && g_settings.fullscreen)
-        acr_hud_text(lx + 16, fy, "WINDOW SIZE APPLIES WHEN IN A WINDOW.", DIM);
+        acr_hud_text(lx + 16, fy, "WINDOW SIZE APPLIES WHEN IN A WINDOW.", HINT);
 }

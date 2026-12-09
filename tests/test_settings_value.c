@@ -32,6 +32,12 @@ int main(void) {
     CHECK(settings_value("lock_sight = 2", "lock_sight", 0, 0, 2) == 2);
     CHECK(settings_value("v=2147483647", "v", 0, 0, INT_MAX) == INT_MAX);
     CHECK(settings_value("v=2147483648", "v", 7, 0, INT_MAX) == 7);
+    CHECK(settings_value("visuals=nope\n", "visuals", 1, 0, 1) == 1);
+    CHECK(settings_value("visuals=0\n", "visuals", 1, 0, 1) == 0);
+    CHECK(settings_value("heat_haze=0\n", "visuals", 1, 0, 1) == 1);
+    CHECK(settings_value("render_scale=3\n", "render_scale", 0, 0, 3) == 3);
+    CHECK(settings_value("frame_rate=3\n", "frame_rate", 0, 0, 2) == 0);
+    CHECK(settings_value("anti_aliasing=\n", "anti_aliasing", 1, 0, 1) == 1);
     printf("settings_value: %d/%d passed\n", checks-fails, checks);
     return fails ? 1 : 0;
 }

@@ -214,7 +214,7 @@ static int build_faces(demo_stage *s, const char *obj, const char *mtl_text, con
     acr_mesh mesh;
     if (!acr_obj_parse(obj, &mtl, &mesh)) return 0;
     if (!mesh.tri_count) { acr_mesh_free(&mesh); return 0; }
-    for (int i = 0; i < mtl.count && s->batches + 2 <= 32; ++i) {
+    for (int i = 0; i < mtl.count && s->batches + 2 <= DEMO_STAGE_BATCHES; ++i) {
         if (!mtl.m[i].textured) continue;
         char path[1200];
         SDL_snprintf(path, sizeof path, "%s/%s", dir, mtl.m[i].texture);
@@ -239,11 +239,21 @@ static int build_faces(demo_stage *s, const char *obj, const char *mtl_text, con
         for (int t = 0; t < mesh.tri_count; ++t) { ov += mark[t] == 1; cp += mark[t] == 2; }
         SDL_Log("stage faces: %d, lying on another face: %d, exact copies dropped: %d", mesh.tri_count, ov, cp);
     }
-    s->tris = SDL_malloc(sizeof *s->tris * (size_t)(mesh.tri_count * 3 + 3));
-    s->semi = SDL_malloc(sizeof *s->semi * (size_t)(mesh.tri_count * 3 + 3));
-    s->tri_area = SDL_malloc(sizeof(int16_t) * (size_t)(mesh.tri_count * 3 + 3));
-    s->semi_area = SDL_malloc(sizeof(int16_t) * (size_t)(mesh.tri_count * 3 + 3));
-    if (!s->tris || !s->semi || !s->tri_area || !s->semi_area) { acr_mesh_free(&mesh); return 0; }
+    /* Grown, not replaced: a Gen 2 stage's models come in several files
+     * (visual.obj, visual-1.obj, ...), each added on. Gen 1: one call. */
+    {
+        const size_t tn = (size_t)s->tri_count + (size_t)mesh.tri_count * 3 + 3;
+        const size_t sn = (size_t)s->semi_count + (size_t)mesh.tri_count * 3 + 3;
+        void *a = SDL_realloc(s->tris, sizeof *s->tris * tn);
+        if (a) s->tris = a;
+        void *b = SDL_realloc(s->semi, sizeof *s->semi * sn);
+        if (b) s->semi = b;
+        void *c = SDL_realloc(s->tri_area, sizeof(int16_t) * tn);
+        if (c) s->tri_area = c;
+        void *d = SDL_realloc(s->semi_area, sizeof(int16_t) * sn);
+        if (d) s->semi_area = d;
+        if (!a || !b || !c || !d) { SDL_free(mark); acr_mesh_free(&mesh); return 0; }
+    }
     const float L[3] = { 0.3f, 0.9f, 0.3f };
     for (int t = 0; t < mesh.tri_count; ++t) {
         const float *a = mesh.v[t * 3].p, *b = mesh.v[t * 3 + 1].p, *c = mesh.v[t * 3 + 2].p;
@@ -255,17 +265,22 @@ static int build_faces(demo_stage *s, const char *obj, const char *mtl_text, con
         const acr_material *m = mesh.material[t] < mtl.count ? &mtl.m[mesh.material[t]] : NULL;
         /* The game's light for this face, per channel (1 = the texel as it is). */
         float gl[3] = { lit, lit, lit };
-        if (mesh.has_colour && !unlit)
+        if (mesh.has_colour && (!unlit || s->smooth))   /* [Gen2] a Gen 2 sky has its own colours */
             for (int k = 0; k < 3; ++k) gl[k] = SDL_roundf(mesh.v[t * 3].c[k] * 255.0f) / 128.0f;
         const float fr = (m ? m->r : 160) * gl[0], fg = (m ? m->g : 160) * gl[1], fb = (m ? m->b : 160) * gl[2];
         const uint8_t r = (uint8_t)SDL_min(fr, 255.0f), g = (uint8_t)SDL_min(fg, 255.0f), bl = (uint8_t)SDL_min(fb, 255.0f);
         if (mark[t] == 2) continue;                    /* an exact copy of an earlier face */
+        /* [Gen2] each point its own light (the PS2 shades across a face) */
+        float pl[3][3];
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k)
+                pl[j][k] = s->smooth && mesh.has_colour ? SDL_roundf(mesh.v[t * 3 + j].c[k] * 255.0f) / 128.0f : gl[k];
         if (m && m->textured && m->kind < s->batches) {
-            uint8_t c[3];
-            for (int k = 0; k < 3; ++k) c[k] = (uint8_t)SDL_min(128.0f * gl[k] + 0.5f, 255.0f);
             const int bi = m->kind + (mark[t] ? 1 : 0);
             acr_vtx *out = s->batch[bi].v + s->batch[bi].count;
             for (int j = 0; j < 3; ++j) {
+                uint8_t c[3];
+                for (int k = 0; k < 3; ++k) c[k] = (uint8_t)SDL_min(128.0f * pl[j][k] + 0.5f, 255.0f);
                 s->batch[bi].area[s->batch[bi].count + j] = mesh.area ? mesh.area[t] : -1;
                 out[j] = vtx(mesh.v[t * 3 + j].p, c[0], c[1], c[2], s->batch[bi].semi ? 128 : 255);
                 out[j].u = mesh.v[t * 3 + j].uv[0];
@@ -278,7 +293,10 @@ static int build_faces(demo_stage *s, const char *obj, const char *mtl_text, con
         acr_vtx *out = semi ? s->semi + s->semi_count : s->tris + s->tri_count;
         int16_t *oa = semi ? s->semi_area + s->semi_count : s->tri_area + s->tri_count;
         for (int j = 0; j < 3; ++j) {
-            out[j] = vtx(mesh.v[t * 3 + j].p, r, g, bl, semi ? 40 : 255);
+            out[j] = s->smooth ? vtx(mesh.v[t * 3 + j].p, (uint8_t)SDL_min((m ? m->r : 160) * pl[j][0], 255.0f),
+                                     (uint8_t)SDL_min((m ? m->g : 160) * pl[j][1], 255.0f),
+                                     (uint8_t)SDL_min((m ? m->b : 160) * pl[j][2], 255.0f), semi ? 40 : 255)
+                               : vtx(mesh.v[t * 3 + j].p, r, g, bl, semi ? 40 : 255);
             oa[j] = mesh.area ? mesh.area[t] : -1;
         }
         if (semi) s->semi_count += 3;
@@ -371,6 +389,9 @@ static const struct { int id; uint8_t zenith[3], horizon[3], cloud[3]; float cov
     { 79, { 60, 120, 196 }, { 200, 214, 228 }, { 244, 244, 248 }, 0.40f },   /* Floating Islands: clear blue */
     { 81, { 10, 2, 0 }, { 176, 92, 10 }, { 120, 60, 20 }, 0.10f },           /* Sundown Desert: black into orange */
     { 82, { 10, 50, 230 }, { 190, 170, 140 }, { 240, 240, 240 }, 0.15f },    /* Abandoned Factory: deep blue, tan haze */
+    /* 2026-12-07: mission maps have no sky on the disc import (the screen
+     * cleared dark behind them); our own missions' maps get one too. */
+    { 15, { 92, 128, 170 }, { 214, 188, 146 }, { 232, 222, 204 }, 0.15f },  /* Desert (map 15, C2): dusty blue into sand haze */
     { 85, { 96, 116, 130 }, { 170, 180, 190 }, { 210, 214, 220 }, 0.60f },   /* Snow Town: overcast */
 };
 
@@ -503,6 +524,120 @@ static float floor_cover(const demo_stage *s, float y, float lo[2], float hi[2])
     return box > 1 ? (float)(area / box) : 0.0f;
 }
 
+/* The far ground (2026-12-07, owner's report: "seeing this pattern in
+ * almost every stage"). Every far.obj on the MoA disc is the same model: a
+ * round sheet 11,750 units across with a square hole in its middle, one
+ * texture picture (a quarter of its page) repeated over its faces. Copied
+ * into a grid out to the horizon (as before), it showed as round patches
+ * with a hole each and dark gaps between them, past the stage's edge.
+ * Now: that one picture cut out of its page as a repeating texture, laid
+ * over one flat sheet (a grid of 4,000-unit squares, for the fog) from the
+ * stage's edge out to the horizon; no gaps, no holes, and far fewer faces
+ * than the tiles (~1,500 triangles against ~12,000). Same height, same
+ * light, the stage's own floor density (16 units a texel). The way back:
+ * return 0 here (docs/CHANGELOG.md). 1: built. */
+#define FAR_CELL 4000.0f
+#define FAR_TEXEL 16.0f
+static int far_ground(demo_stage *s, const demo_stage *tmp, const char *mtl, const char *sdir, float far_y,
+                      int cut, const float cut_lo[2], const float cut_hi[2]) {
+    /* One textured material only, and its picture. */
+    int bi = -1;
+    for (int i = 0; i < tmp->batches; ++i)
+        if (tmp->batch[i].count) {
+            if (bi >= 0 && tmp->batch[i].texture != tmp->batch[bi].texture) return 0;
+            bi = i;
+        }
+    const char *k = mtl ? SDL_strstr(mtl, "map_Kd ") : NULL;
+    if (bi < 0 || !k || SDL_strstr(k + 7, "map_Kd ")) return 0;
+    char name[256];
+    int n = 0;
+    for (k += 7; *k && *k != '\n' && *k != '\r' && n + 1 < (int)sizeof name; ++k) name[n++] = *k;
+    name[n] = 0;
+    /* The part of the page its faces use, and their light. */
+    float ulo = 1e9f, uhi = -1e9f, vlo = 1e9f, vhi = -1e9f, rgb[3] = { 0, 0, 0 };
+    int cnt = 0;
+    for (int i = 0; i < tmp->batches; ++i)
+        for (int j = 0; j < tmp->batch[i].count; ++j) {
+            const acr_vtx *v = &tmp->batch[i].v[j];
+            ulo = SDL_min(ulo, v->u); uhi = SDL_max(uhi, v->u);
+            vlo = SDL_min(vlo, v->v); vhi = SDL_max(vhi, v->v);
+            rgb[0] += v->r; rgb[1] += v->g; rgb[2] += v->b;
+            ++cnt;
+        }
+    char path[1200];
+    SDL_snprintf(path, sizeof path, "%s/%s", sdir, name);
+    size_t size = 0;
+    uint8_t *data = SDL_LoadFile(path, &size);
+    if (!data) return 0;
+    acr_image img;
+    const int ok = acr_png_decode(data, size, &img);
+    SDL_free(data);
+    if (!ok) return 0;
+    const int x0 = (int)SDL_floorf(ulo * img.w + 0.25f), x1 = (int)SDL_ceilf(uhi * img.w - 0.25f);
+    const int y0 = (int)SDL_floorf(vlo * img.h + 0.25f), y1 = (int)SDL_ceilf(vhi * img.h - 0.25f);
+    const int w = x1 - x0, h = y1 - y0;
+    uint32_t tex = 0;
+    /* Power-of-two sizes only (GLES 2 repeats no others). */
+    if (x0 >= 0 && y0 >= 0 && x1 <= img.w && y1 <= img.h && w >= 8 && h >= 8 && !(w & (w - 1)) && !(h & (h - 1))) {
+        uint8_t *rgba = SDL_malloc((size_t)w * h * 4);
+        if (rgba) {
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const int i = (y0 + y) * img.w + x0 + x;
+                    uint8_t *o = rgba + 4 * (y * w + x);
+                    if (img.indexed) SDL_memcpy(o, img.palette[img.pixels[i]], 4);
+                    else SDL_memcpy(o, img.pixels + 4 * (size_t)i, 4);
+                    o[3] = 255;                                     /* drawn solid, as the tiles were */
+                }
+            tex = acr_render_texture(rgba, w, h, 3);
+            SDL_free(rgba);
+        }
+    }
+    acr_image_free(&img);
+    if (!tex) return 0;
+    /* The sheet: out to the horizon (40,000) past the stage's edge, or
+     * round the middle; squares cut at the stage's box edge so none
+     * reaches inside it (its pits stay open). */
+    const float lo[2] = { cut ? cut_lo[0] : 0, cut ? cut_lo[1] : 0 }, hi[2] = { cut ? cut_hi[0] : 0, cut ? cut_hi[1] : 0 };
+    float line[2][64];
+    int lines[2] = { 0, 0 };
+    for (int a = 0; a < 2; ++a) {
+        const float r_lo = lo[a] - 40000.0f, r_hi = hi[a] + 40000.0f;
+        const int out = (int)SDL_ceilf(40000.0f / FAR_CELL), in = SDL_min(40, (int)SDL_ceilf((hi[a] - lo[a]) / FAR_CELL));
+        for (int i = out; i > 0; --i) line[a][lines[a]++] = SDL_max(r_lo, lo[a] - i * FAR_CELL);
+        for (int i = 0; i < in; ++i) line[a][lines[a]++] = lo[a] + (hi[a] - lo[a]) * i / (float)in;
+        line[a][lines[a]++] = hi[a];
+        for (int i = 1; i <= out; ++i) line[a][lines[a]++] = SDL_min(r_hi, hi[a] + i * FAR_CELL);
+    }
+    acr_vtx *v = SDL_malloc(sizeof *v * (size_t)(lines[0] * lines[1] * 6));
+    if (!v) return 0;
+    const uint8_t r = (uint8_t)(rgb[0] / cnt), g = (uint8_t)(rgb[1] / cnt), b = (uint8_t)(rgb[2] / cnt);
+    const float per_u = w * FAR_TEXEL, per_v = h * FAR_TEXEL;
+    int m = 0;
+    for (int j = 0; j + 1 < lines[1]; ++j)
+        for (int i = 0; i + 1 < lines[0]; ++i) {
+            const float xa = line[0][i], xb = line[0][i + 1], za = line[1][j], zb = line[1][j + 1];
+            if (xb - xa < 1 || zb - za < 1) continue;
+            const float cx = (xa + xb) / 2, cz = (za + zb) / 2;
+            if (cut && cx > lo[0] && cx < hi[0] && cz > lo[1] && cz < hi[1]) continue;
+            const float px[4] = { xa, xb, xb, xa }, pz[4] = { za, za, zb, zb };
+            static const int idx[6] = { 0, 2, 1, 0, 3, 2 };
+            for (int c = 0; c < 6; ++c) {
+                const float p[3] = { px[idx[c]], far_y - 6.0f, pz[idx[c]] };
+                v[m] = vtx(p, r, g, b, 255);
+                v[m].u = p[0] / per_u;
+                v[m].v = p[2] / per_v;
+                ++m;
+            }
+        }
+    s->far[s->fars].v = v;
+    s->far[s->fars].count = m;
+    s->far[s->fars].texture = tex;
+    ++s->fars;
+    SDL_Log("stage: far ground %d triangles (%dx%d texels from %s, one sheet past the stage's edge)", m / 3, w, h, name);
+    return 1;
+}
+
 static void load_far(demo_stage *s, const char *sdir) {
     char path[1200];
     SDL_snprintf(path, sizeof path, "%s/far.obj", sdir);
@@ -519,7 +654,7 @@ static void load_far(demo_stage *s, const char *sdir) {
                 hi = SDL_max(hi, tmp.batch[i].v[j].x);
             }
         const float size = hi - lo;
-        const int reach = size > 1000.0f ? (int)SDL_ceilf(40000.0f / size) : 0;
+        int reach = size > 1000.0f ? (int)SDL_ceilf(40000.0f / size) : 0;
         /* A far plane level with the stage's own floor (Snow Bunkers: both
          * at 0) would be drawn over the floor's holes, the pits the ACs drop
          * into. Where the stage's floor already covers the ground (half its
@@ -537,6 +672,7 @@ static void load_far(demo_stage *s, const char *sdir) {
                              cut_lo[0], cut_hi[0], cut_lo[1], cut_hi[1]);
         }
         const int tiles = (2 * reach + 1) * (2 * reach + 1);
+        if (far_n && far_ground(s, &tmp, mtl, sdir, far_y, cut, cut_lo, cut_hi)) reach = 0;   /* done: no tiles */
         for (int i = 0; i < tmp.batches && s->fars < 4 && reach; ++i) {
             const int n = tmp.batch[i].count;
             if (!n) continue;
@@ -571,6 +707,98 @@ static void load_far(demo_stage *s, const char *sdir) {
     SDL_free(obj); SDL_free(mtl);
 }
 
+/* lights.txt (acr_stages_moa.c write_lights): game axes, x not mirrored.
+ * Kept with the engine's x, as the collision is. */
+static void read_lights(const char *text, demo_stage *s) {
+    int n = 0, cap = 0;
+    for (const char *p = text; p && *p; ) {
+        const char *e = SDL_strchr(p, '\n');
+        if (!SDL_strncmp(p, "set ", 4)) {
+            long v[23];
+            int k = 0;
+            char *q = (char *)p + 4;
+            for (; k < 23; ++k) {
+                char *end;
+                v[k] = SDL_strtol(q, &end, 10);
+                if (end == q) break;
+                q = end;
+            }
+            if (k >= 22 && v[0] >= 0 && v[0] < 32) {
+                const int i = (int)v[0];
+                for (int j = 0; j < 9; ++j) { s->light_set[i].llm[j] = (int16_t)v[1 + j]; s->light_set[i].lcm[j] = (int16_t)v[10 + j]; }
+                for (int j = 0; j < 3; ++j) s->light_set[i].bk[j] = (uint8_t)SDL_clamp(v[19 + j], 0, 255);
+                s->light_set[i].ok = 1;
+            }
+        } else if (!SDL_strncmp(p, "area ", 5)) {
+            long v[7];
+            int k = 0;
+            char *q = (char *)p + 5;
+            for (; k < 7; ++k) {
+                char *end;
+                v[k] = SDL_strtol(q, &end, 10);
+                if (end == q) break;
+                q = end;
+            }
+            if (k == 7 && v[6] >= 0 && v[6] < 32) {
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 64;
+                    void *grown = SDL_realloc(s->light_area, sizeof *s->light_area * (size_t)cap);
+                    if (!grown) break;
+                    s->light_area = grown;
+                }
+                struct demo_stage_light_area *a = &s->light_area[n++];
+                for (int j = 0; j < 3; ++j) { a->lo[j] = (int32_t)v[j]; a->hi[j] = (int32_t)v[3 + j]; }
+                if (!acr_gen1_world_mirror) { a->lo[0] = (int32_t)-v[3]; a->hi[0] = (int32_t)-v[0]; }
+                a->set = (uint8_t)v[6];
+            }
+        }
+        p = e ? e + 1 : NULL;
+    }
+    s->light_areas = n;
+}
+
+int demo_stage_light(const demo_stage *s, const float pos[3], acr_lighting *out) {
+    if (!s->ok || s->light_areas <= 0) return 0;
+    /* the area whose box is nearest (0 inside it); game y is down */
+    const float p[3] = { pos[0], -pos[1], pos[2] };
+    int best = -1;
+    float best_d = 0;
+    for (int i = 0; i < s->light_areas; ++i) {
+        const struct demo_stage_light_area *a = &s->light_area[i];
+        if (!s->light_set[a->set].ok) continue;
+        float d = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float lo = (float)SDL_min(a->lo[k], a->hi[k]), hi = (float)SDL_max(a->lo[k], a->hi[k]);
+            const float o = p[k] < lo ? lo - p[k] : p[k] > hi ? p[k] - hi : 0.0f;
+            d += o * o;
+        }
+        if (best < 0 || d < best_d) { best = i; best_d = d; }
+    }
+    if (best < 0) return 0;
+    const int mirror = s->mirror;
+    const int16_t *llm = s->light_set[s->light_area[best].set].llm, *lcm = s->light_set[s->light_area[best].set].lcm;
+    const uint8_t *bk = s->light_set[s->light_area[best].set].bk;
+    /* GTE, per channel: i = BK x 16 + sum(LCM x lim(L . n)) / 4096 (4096 = 1), and
+     * the colour 0x40 x i / 4096, where 128 is the texel as it is. acr_light:
+     * colour = surface x (ambient + sum(light x dot)) / 128, so for a surface of
+     * 128 (the texel as it is): ambient = BK / 4, a light's channel = LCM / 64.
+     * A light row L points toward the light; acr_light wants the way it travels. */
+    out->ambient_r = (uint8_t)(bk[0] / 4);
+    out->ambient_g = (uint8_t)(bk[1] / 4);
+    out->ambient_b = (uint8_t)(bk[2] / 4);
+    out->count = 3;
+    for (int j = 0; j < 3; ++j) {
+        const int gx = llm[j * 3], gy = llm[j * 3 + 1], gz = llm[j * 3 + 2];
+        const int ex = mirror ? gx : -gx, ey = -gy, ez = gz;   /* game -> engine axes */
+        acr_light_dir *d = &out->light[j];
+        d->dx = (int16_t)-ex; d->dy = (int16_t)-ey; d->dz = (int16_t)-ez;
+        d->r = (uint8_t)SDL_clamp(lcm[0 * 3 + j] / 64, 0, 255);
+        d->g = (uint8_t)SDL_clamp(lcm[1 * 3 + j] / 64, 0, 255);
+        d->b = (uint8_t)SDL_clamp(lcm[2 * 3 + j] / 64, 0, 255);
+    }
+    return 1;
+}
+
 int demo_stage_mirror = 1;
 
 int demo_stage_load(const char *dir, int id, demo_stage *out) {
@@ -578,13 +806,19 @@ int demo_stage_load(const char *dir, int id, demo_stage *out) {
     const int mirror_before = acr_gen1_world_mirror;
     acr_gen1_world_mirror = demo_stage_mirror;   /* the setting, taken as a stage loads */
     out->mirror = demo_stage_mirror;
-    char path[1024];
-    SDL_snprintf(path, sizeof path, "%s/stages/%02d/collision.obj", dir, id);
-    char *coll = mirror_obj(load_text(path));
-    SDL_snprintf(path, sizeof path, "%s/stages/%02d/stage.toml", dir, id);
-    char *toml = load_text(path);
+    char path[1200];
     char sdir[1100];
     SDL_snprintf(sdir, sizeof sdir, "%s/stages/%02d", dir, id);
+#ifdef ACR_GEN2
+    if (id >= DEMO_STAGE_AC2_BASE) {   /* [Gen2] an Armored Core 2 stage (acr_stages_ac2.c) */
+        SDL_snprintf(sdir, sizeof sdir, "%s/gen2/ac2/stages/%d", dir, id - DEMO_STAGE_AC2_BASE);
+        out->smooth = 1;
+    }
+#endif
+    SDL_snprintf(path, sizeof path, "%s/collision.obj", sdir);
+    char *coll = mirror_obj(load_text(path));
+    SDL_snprintf(path, sizeof path, "%s/stage.toml", sdir);
+    char *toml = load_text(path);
     SDL_snprintf(path, sizeof path, "%s/visual.obj", sdir);
     char *vis = mirror_obj(load_text(path));
     SDL_snprintf(path, sizeof path, "%s/visual.mtl", sdir);
@@ -674,6 +908,19 @@ int demo_stage_load(const char *dir, int id, demo_stage *out) {
     /* The textured models; imports from before 2026-11-19 (or a stage
      * without them) fall back to the flat green ones, with outlines. */
     int drawn = ok && vis && build_faces(out, vis, mtl, sdir, 0);
+#ifdef ACR_GEN2
+    /* [Gen2] the rest of an AC2 stage's models: visual-1.obj, visual-2.obj, ...
+     * (16 materials a file), added to the first's. */
+    for (int f = 1; drawn && out->smooth && f < 16; ++f) {
+        SDL_snprintf(path, sizeof path, "%s/visual-%d.obj", sdir, f);
+        char *more = mirror_obj(load_text(path));
+        if (!more) break;
+        SDL_snprintf(path, sizeof path, "%s/visual-%d.mtl", sdir, f);
+        char *more_mtl = load_text(path);
+        if (!build_faces(out, more, more_mtl, sdir, 0)) SDL_Log("stage %d: visual-%d.obj unreadable", id, f);
+        SDL_free(more); SDL_free(more_mtl);
+    }
+#endif
     if (ok && !drawn) {
         demo_stage_free_draw(out);
         SDL_free(vis); SDL_free(mtl);
@@ -698,9 +945,10 @@ int demo_stage_load(const char *dir, int id, demo_stage *out) {
         char *sky_mtl = load_text(path);
         demo_stage tmp;
         SDL_memset(&tmp, 0, sizeof tmp);
+        tmp.smooth = out->smooth;
         if (sky && build_faces(&tmp, sky, sky_mtl, sdir, 1)) {
             for (int i = 0; i < tmp.batches; ++i) {
-                if (tmp.batch[i].count && out->skies < 4) {
+                if (tmp.batch[i].count && out->skies < DEMO_STAGE_SKIES) {
                     out->sky[out->skies].v = tmp.batch[i].v;
                     out->sky[out->skies].count = tmp.batch[i].count;
                     out->sky[out->skies].texture = tmp.batch[i].texture;
@@ -717,6 +965,25 @@ int demo_stage_load(const char *dir, int id, demo_stage *out) {
         out->gimmicks = load_text(path);
         load_far(out, sdir);
         setup_backdrop(out);
+#ifdef ACR_GEN2
+        /* [Gen2] an AC2 stage without a sky model: its fog colour behind it
+         * (stage.toml fog, the PS2's FOGCOL; the sea arena's is sky blue). */
+        const char *fg = out->smooth ? SDL_strstr(toml, "\nfog = [") : NULL;
+        if (fg) {
+            int c[5] = { 0, 0, 0, 0, 0 };
+            const int got = SDL_sscanf(fg + 8, "%d, %d, %d, %d, %d", &c[0], &c[1], &c[2], &c[3], &c[4]);
+            if (got >= 3) {
+                for (int k = 0; k < 3; ++k) out->fog_rgb[k] = (uint8_t)SDL_clamp(c[k], 0, 255);
+                if (!out->skies) {
+                    SDL_memcpy(out->zenith, out->fog_rgb, 3);
+                    SDL_memcpy(out->horizon, out->fog_rgb, 3);
+                    out->backdrop = build_dome(out);
+                }
+            }
+            /* and the fog itself (imports from 2026-12-07 evening on: start, end) */
+            if (got == 5 && c[4] > c[3]) { out->fog_on = 1; out->fog_start = (float)c[3]; out->fog_end = (float)c[4]; }
+        }
+#endif
         const char *n = SDL_strstr(toml, "name = \"");
         if (n) {
             n += 8;
@@ -728,6 +995,12 @@ int demo_stage_load(const char *dir, int id, demo_stage *out) {
         const acr_gen1_stage *c = &out->collision;
         const int32_t hx = (c->hi[0] - c->lo[0]) / 2, hz = (c->hi[2] - c->lo[2]) / 2;
         out->half = (hx < hz ? hx : hz) * 7 / 10;
+    }
+    if (ok) {
+        SDL_snprintf(path, sizeof path, "%s/lights.txt", sdir);
+        char *lights = load_text(path);
+        if (lights) read_lights(lights, out);
+        SDL_free(lights);
     }
     SDL_free(coll); SDL_free(toml); SDL_free(vis); SDL_free(mtl);
     if (!ok) {
@@ -758,6 +1031,7 @@ static void demo_stage_free_draw(demo_stage *s) {
 
 void demo_stage_free(demo_stage *s) {
     SDL_free(s->gimmicks);
+    SDL_free(s->light_area);
     s->gimmicks = NULL;
     acr_gen1_stage_free(&s->collision);
     demo_stage_free_draw(s);
@@ -844,7 +1118,26 @@ void demo_stage_draw_sky(const demo_stage *s, const float eye[3], float t) {
     acr_render_sky(v, k, s->cloud_tex, eye);
 }
 
+int demo_stage_blue_sky(const demo_stage *s) {
+    /* Bright and blue overhead: blue at least 140 and well above red (night,
+     * space, dusk, overcast and under-water skies all fail one of these). */
+    if (!s->ok || !s->backdrop) return 0;
+    const int r = s->zenith[0], g = s->zenith[1], b = s->zenith[2];
+    return b >= 140 && b > r + 40 && b > g;
+}
+
+int demo_stage_desert(const demo_stage *s) {
+    return s->ok && (s->id == 15 || s->id == 81);
+}
+
 int demo_stage_fog(const demo_stage *s, acr_fog *out) {
+    if (s->ok && s->smooth) {   /* [Gen2] an AC2 stage: its own fog, or none */
+        if (!s->fog_on) return 0;
+        out->start = s->fog_start;
+        out->end = s->fog_end;
+        out->r = s->fog_rgb[0]; out->g = s->fog_rgb[1]; out->b = s->fog_rgb[2];
+        return 1;
+    }
     if (!s->ok || !s->backdrop) return 0;
     out->start = 18000.0f;
     out->end = 39000.0f;

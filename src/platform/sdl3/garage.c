@@ -46,6 +46,9 @@ enum {
     M_SAVELOC,                /* DATA > SAVE LOCATION, Android only (2026-12-04; save_loc.h) */
     M_AR_AC1,                 /* ARENA > ARMORED CORE: AC1's Raven ranking, crossed out for now (docs/ARENA-AC1.md) */
     M_AR_MOA_HEAD,            /* ARENA > MASTER OF ARENA: a heading over its three arenas, not chosen */
+    M_GRAPHICS,               /* SYSTEM > GRAPHICS: VISUALS and FIGHT INTRO (2026-12-07, one VISUALS row 2026-12-08, docs/GRAPHICS.md) */
+    M_GEN2_TEST,              /* [Gen2] GARAGE > GEN 2 TEST, Gen 2 builds only (docs/GEN2-GATE.md) */
+    M_GEN2_ARENA,             /* [Gen2] GARAGE > AC2 ARENA: Armored Core 2's ladder (arena.c), Gen 2 builds only */
     M_COUNT
 };
 static const char *const k_menu[M_COUNT] = {
@@ -60,7 +63,10 @@ static const char *const k_menu[M_COUNT] = {
     "SCREENS", "SOUND",
     "AI PILOT", "AI PILOT TRAINING",
     "SAVE LOCATION",
-    "ARMORED CORE", "MASTER OF ARENA"
+    "ARMORED CORE", "MASTER OF ARENA",
+    "GRAPHICS",
+    "GEN 2 TEST",
+    "AC2 ARENA"
 };
 /* An entry's name as shown: AUTO SAVE carries its setting. */
 static char g_pin_name[64];   /* garage_set_partner_pin: the MULTIPLAYER column's pinned row */
@@ -93,7 +99,10 @@ static const char *const k_menu_info[M_COUNT][2] = {
     [M_CONTROLS] = { "CONTROLLER AND KEY LAYOUTS.", "" },
     [M_VIDEO] = { "RESOLUTION AND FILTERS.", "" },
     [M_AUDIO] = { "MUSIC, FIGHT AND MENU VOLUME.", "" },
-    [M_AI] = { "AC TEST'S OPPONENT:", "GEN 1 OR THE GEN 2 TEST AC." },
+    [M_GRAPHICS] = { "VISUALS: UPGRADED OR ORIGINAL.", "AND THE FIGHT INTRO." },
+    [M_AI] = { "AC TEST'S OPPONENT:", "GEN 1 OR AN AC2 AC." },
+    [M_GEN2_TEST] = { "GEN 2 TEST: YOUR AC AGAINST", "AN AC2 AC, FLOWN BY THE AI." },
+    [M_GEN2_ARENA] = { "ARMORED CORE 2'S ARENA: CLIMB", "ITS RANKS FROM 50 WITH YOUR AC." },
     [M_UPDATES] = { "LOOK FOR A NEWER VERSION.", "" },
     [M_SAVELOC] = { "KEEP SAVES IN A FOLDER YOU PICK,", "E.G. ONE SYNCTHING SHARES." },
     [M_REIMPORT] = { "IMPORT A DISC AGAIN.", "SAVES ARE KEPT." },
@@ -103,7 +112,7 @@ static const char *const k_menu_info[M_COUNT][2] = {
     [M_LAN] = { "PLAY OVER LAN OR ONLINE.", "LOBBIES, HOST, OR JOIN BY IP / CODE." },
     [M_VERSUS] = { "FIGHT YOUR PARTNER.", "THEY PICK VERSUS TOO TO ACCEPT." },
     [M_DISCONNECT] = { "LEAVE YOUR PARTNER.", "BOTH PLAY ON ALONE." },
-    [M_JOIN_PARTNER] = { "YOUR PARTNER IS WAITING.", "VERSUS: A READIES. ELSE A OPENS ITS MENU." },
+    [M_JOIN_PARTNER] = { "YOUR PARTNER IS WAITING.", "A: JOIN THEM AND START." },
     [M_ONLINE] = { "PLAY OVER THE INTERNET.", "OPEN LOBBIES OR BRIEFING CODES." },
     [M_AR_PP] = { "PROJECT PHANTASMA'S", "RANKING LADDER." },
     [M_AR_MOA] = { "MASTER OF ARENA'S", "MAIN RANKS." },
@@ -120,7 +129,7 @@ static const char *const k_menu_info[M_COUNT][2] = {
 /* The hangar menu's columns, left to right; GARAGE is in focus at the start. */
 enum { X_SYSTEM, X_DATA, X_VERSUS, X_ARENA, X_GARAGE, X_MISSION, X_COLS };
 static const char *const k_col_name[X_COLS] = { "SYSTEM", "DATA", "MULTIPLAYER", "ARENA", "GARAGE", "MISSION" };
-#define X_ROWS_MAX 8
+#define X_ROWS_MAX 9   /* [Gen2] 9: GARAGE in Gen 2 builds (GEN 2 TEST, AC2 ARENA, AI PILOT) */
 /* Hub entries whose content isn't there yet are crossed out and do
  * nothing when pressed (user, 2026-11-27). */
 static int g_linked;            /* garage_set_linked */
@@ -133,6 +142,7 @@ static int item_available(int id) {
     case M_AR_MOA: return arena_hub_available(2);
     case M_AR_COMM: return arena_hub_available(ARENA_ROW_COMMUNITY);
     case M_AR_EX: return arena_hub_available(ARENA_ROW_EX);
+    case M_GEN2_ARENA: return arena_hub_available(ARENA_ROW_AC2);
     case M_AR_AC1: return ac1wb_on();   /* reference only, unless the AC1 workbench is on (ac1_workbench.h) */
     default: return 1;
     }
@@ -140,9 +150,9 @@ static int item_available(int id) {
 
 static const int k_col_items[X_COLS][X_ROWS_MAX + 1] = {   /* -1 ends a column */
 #if ACR_GEN2   /* M_AI = TEST OPPONENT; Gen 1 builds have no AI settings (2026-12-03) */
-    { M_UPDATES, M_CONTROLS, M_AUDIO, M_VIDEO, M_AI, M_REIMPORT, M_QUIT, -1 },
+    { M_UPDATES, M_CONTROLS, M_AUDIO, M_VIDEO, M_GRAPHICS, M_AI, M_REIMPORT, M_QUIT, -1 },
 #else
-    { M_UPDATES, M_CONTROLS, M_AUDIO, M_VIDEO, M_REIMPORT, M_QUIT, -1 },
+    { M_UPDATES, M_CONTROLS, M_AUDIO, M_VIDEO, M_GRAPHICS, M_REIMPORT, M_QUIT, -1 },
 #endif
 #ifdef SDL_PLATFORM_ANDROID
     { M_SAVE, M_LOAD, M_AUTOSAVE, M_NEWGAME, M_SAVELOC, -1 },
@@ -152,7 +162,11 @@ static const int k_col_items[X_COLS][X_ROWS_MAX + 1] = {   /* -1 ends a column *
     { M_SPLIT, M_LAN, -1 },   /* LAN + ONLINE merged: one NETWORK screen (2026-12-02) */
     /* owner, 2026-12-04: Community first, then the games in order, Master of Arena's three under its heading */
     { M_AR_COMM, M_AR_AC1, M_AR_PP, M_AR_MOA_HEAD, M_AR_MOA, M_AR_MOA_SUB, M_AR_EX, M_ROGUE, -1 },
+#if ACR_GEN2   /* [Gen2] GEN 2 TEST under AC TEST, Gen 2 builds only */
+    { M_ASSEMBLY, M_COLOR, M_EMBLEM, M_SHOP, M_PERFORMANCE, M_TEST, M_GEN2_TEST, M_GEN2_ARENA, -1 },
+#else
     { M_ASSEMBLY, M_COLOR, M_EMBLEM, M_SHOP, M_PERFORMANCE, M_TEST, -1 },   /* optional parts: ASSEMBLY's tab */
+#endif
     { M_MISSIONS, M_MAIL, -1 },
 };
 /* Linked to a network partner (main.c, multiplayer step 3): MULTIPLAYER's
@@ -240,9 +254,9 @@ static const int k_page_system[] = { M_SAVE, M_LOAD, M_AUTOSAVE, M_NEWGAME, M_SE
  * UPDATES on every platform with an updater (update.h): Android reads
  * android-latest, Windows / Linux (Steam Deck) read desktop-latest. */
 #if ACR_GEN2
-static const int k_page_settings[] = { M_UPDATES, M_CONTROLS, M_VIDEO, M_AUDIO, M_AI, M_REIMPORT, M_BACK };
+static const int k_page_settings[] = { M_UPDATES, M_CONTROLS, M_VIDEO, M_GRAPHICS, M_AUDIO, M_AI, M_REIMPORT, M_BACK };
 #else
-static const int k_page_settings[] = { M_UPDATES, M_CONTROLS, M_VIDEO, M_AUDIO, M_REIMPORT, M_BACK };
+static const int k_page_settings[] = { M_UPDATES, M_CONTROLS, M_VIDEO, M_GRAPHICS, M_AUDIO, M_REIMPORT, M_BACK };
 #endif
 static const int k_page_rogue[] = { M_ASSEMBLY, M_EXIT_RUN };
 static const char *const k_page_title[GARAGE_PAGES] = { "MAIN MENU", "GARAGE", "SYSTEM", "SETTINGS" };
@@ -571,12 +585,14 @@ static garage_command choose(garage_ui *ui, garage_data *d, int id, int *err) {
         case M_AR_MOA: ui->arena_row = 2; return GC_ARENA;
         case M_AR_COMM: ui->arena_row = ARENA_ROW_COMMUNITY; return GC_ARENA;
         case M_AR_EX: ui->arena_row = ARENA_ROW_EX; return GC_ARENA;
+        case M_GEN2_ARENA: ui->arena_row = ARENA_ROW_AC2; return GC_ARENA;   /* [Gen2] */
         case M_AR_AC1: return GC_AC1_WORKBENCH;   /* only reached when the workbench is on */
         case M_MISSIONS: return GC_MISSIONS;
         case M_MAIL: return GC_MAIL;
         case M_CONTROLS: return GC_CONTROLS;
         case M_VIDEO: return GC_VIDEO;
         case M_AUDIO: return GC_AUDIO;
+        case M_GRAPHICS: return GC_GRAPHICS;
         case M_AI: return GC_AI;
         case M_UPDATES: return GC_UPDATES;
         case M_SAVELOC: return GC_SAVELOC;
@@ -603,10 +619,10 @@ static garage_command choose(garage_ui *ui, garage_data *d, int id, int *err) {
         case M_QUIT: case M_EXIT_RUN: return GC_QUIT;
         default: break;
         }
-    if (id == M_TEST || id == M_NETWORK || id == M_SPLIT || id == M_LAN || id == M_ONLINE || id == M_VERSUS) {
+    if (id == M_TEST || id == M_GEN2_TEST || id == M_NETWORK || id == M_SPLIT || id == M_LAN || id == M_ONLINE || id == M_VERSUS) {
         acr_gen1_fit_numbers n;
         const unsigned fail = acr_gen1_garage_check(d->hangar, d->cat, &n);
-        if (!fail) return id == M_TEST ? GC_TEST : id == M_SPLIT ? GC_SPLIT : id == M_LAN ? GC_LAN : id == M_VERSUS ? GC_NET_VERSUS :
+        if (!fail) return id == M_TEST ? GC_TEST : id == M_GEN2_TEST ? GC_GEN2_TEST : id == M_SPLIT ? GC_SPLIT : id == M_LAN ? GC_LAN : id == M_VERSUS ? GC_NET_VERSUS :
                            id == M_ONLINE ? GC_ONLINE : GC_NETWORK;
         say(ui, fail & ACR_GEN1_FAIL_MISSING_PART ? "AC EQUIPMENT INCOMPLETE." :
                 fail & ACR_GEN1_FAIL_NO_BOOSTER ? "THESE LEGS NEED A BOOSTER." :

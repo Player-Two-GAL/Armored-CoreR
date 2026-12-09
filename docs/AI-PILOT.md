@@ -97,6 +97,8 @@ new format number and a reader for the old one. All numbers are unsigned. Times 
 - Low AP (< 30 %) and cover: `low_ms, low_back_ms, low_blocked_ms, blocked_ms` (stage between us).
 - Opening (first 5 s after GO): `open_fwd_ms, open_back_ms, open_l_ms, open_r_ms, open_boost_ms, open_air_ms,
   open_dist_start, open_dist_end, open_first_slot` (first weapon fired: slot + 1).
+- `stage` (added 2026-12-05, still format 1): the stage's id + 1 (1 = the open floor); 0 in fights recorded
+  before it (not known). Older games skip the key. Feeds the pilot's stage list (below).
 - `weapons`, then per weapon: `slot, part, kind` (0 gun, 1 missile, 2 blade), `straight, stance,
   held_ms[10]` (in hand, by distance), `presses, press_dist, press_aim` (sums), `out_of_reach, unlocked`,
   `hits, damage` (the target's AP dropping within 3 s of the weapon's last press; blade 1.5 s),
@@ -116,6 +118,7 @@ phrase_format = 1        (the phrase list, acr_gen1_profile.h; 0: from before th
 rules = 35
 fights = 12              (the relay refuses under 10)
 phrases = [7, 70]        (the written profile: picked phrase numbers, the style line first)
+stages = [27, 74]        (2026-12-05, optional: the stage ids the pilot has fight data for)
 [pilot]
 format = 1
 react_ms = 220 ...       (every number, then the weapons in use)
@@ -132,6 +135,14 @@ arena. Example: `relay/fixtures/arena-entry.txt` (written by the game; `test_gen
 drifts).
 
 Sent by GARAGE > AI PILOT > SUBMIT (step 4, "On the PC").
+
+**Stages (owner, 2026-12-05).** Players fight differently on different layouts, so a pilot only fights where it
+has data. `stages` lists the stage ids its kept fights (the newest 100) were on (`acr_gen1_trainer_stages`;
+ascending, at most 32). Challenging it in ARENA > COMMUNITY ARENA offers only those stages in the challenge
+window (`arena.c` `ask_stages`); NEXT after a win moves to the next pilot's first stage when it hasn't fought on
+the current one. If none of its stages are in the challenger's import, the challenge is refused with a message.
+No line or an empty list (an older entry, or a pilot whose fights all predate stage recording): any stage. SPAR
+offers the same stages for your own pilot. The ranker still fights everyone on Green Silo (27).
 
 ## The written profile (step 4, `acr_gen1_profile`)
 
@@ -215,6 +226,8 @@ or a text AI. `src/gen1/acr_gen1_profile.{h,c}`, no OS calls.
 ## Rankings
 
 Each entry flies with its own pilot (fighter 0's was the opponent's until now; both were balanced, so the same).
+Each pair fights on a stage both pilots know (owner, 2026-12-06; `acr_gen1_rank_pair_stage`): Green Silo when both
+have fought there (or list no stages), else the lowest stage both list, Green Silo if they share none.
 An entry that changes under its code (a re-submission) is fought again: the ranker keeps each code's
 fingerprint (the entry's text) in `ranker/builds.txt` and drops the old results of a code whose fingerprint
 changed. Codes it hasn't seen before keep their results.
@@ -293,12 +306,15 @@ same fights give the same pilot, bad numbers still give a valid one.
   asks OPT IN / NO THANKS; B is not an answer (asked again). NO THANKS removes the GARAGE entry; from then on
   SYSTEM shows AI PILOT TRAINING: OFF / ON (A switches it; ON brings the GARAGE entry back). Switching it off
   keeps everything recorded.
-- **Recorded:** versus (split screen; online only your own fighter) and Arena fights (Phantasma, MoA, MoA
-  Sub-Arena, Community, Ex; split screen co-op on each player's own save). Not: Rogue Arena, missions, AC TEST,
-  rankings. The HUD's REC marker shows in the recorded player's view.
-- **Counted:** a win or a loss after at least 15 s of fighting. Not a draw, a give-up, leaving a split screen
-  fight, a disconnect or anything shorter. Each counted round is a fight (a versus of several rounds gives
-  several).
+- **Recorded:** 1v1 only: versus (split screen; online only your own fighter) and Arena fights (Phantasma, MoA,
+  MoA Sub-Arena, Community, Ex). Not: co-op (an Arena fight with a partner, split screen or online; owner,
+  2026-12-06: play there is too different from a normal 1v1), Rogue Arena, missions, AC TEST, rankings. The HUD's REC marker shows in the recorded player's view.
+- **Counted (2026-12-05):** a win or a loss after at least 5 s of fighting **and engaged**: the player pressed a
+  weapon or swung at least 3 times and moved (forward / back / strafe / boost) for at least 2 s
+  (`acr_gen1_rec_engaged`). Was 15 s: fast-kill builds died before that and nothing was recorded. Not a draw,
+  a give-up, leaving a split screen fight, a disconnect, an idle fight or anything shorter. The log says
+  "not engaged" or "too short". Each counted round is a fight (a versus of several rounds gives several). The
+  analyzer already weighs by fighting time, so a short fight moves the habits less than a long one.
 - **Files:** `ai-pilot/<save file name>.toml` in the save folder: the answer, the count, from 10 fights the
   fitted pilot (`pilot_fights`, `[pilot]`) and its AI build (an `ACRBUILD` section), then the newest 100
   summaries. Never uploaded. Saves, LOAD and NEW GAME don't touch it.
@@ -319,7 +335,7 @@ same fights give the same pilot, bad numbers still give a valid one.
   number in green with a square is the one in use. When the pilot is fitted again and the picked text is no
   longer among the three, sample 1 stands and the page says "THE PILOT LEARNED MORE: NEW SAMPLES. PICK AGAIN."
 - **SUBMIT** (step 4): what will be sent (the pilot and AC names from the player's garage, the fight count, the
-  profile text in use), whether the AI build passes VS START, and a SUBMIT button (UPDATE once sent from this
+  profile text in use, STAGES: the stages it has fought on, which challengers are limited to), whether the AI build passes VS START, and a SUBMIT button (UPDATE once sent from this
   save). A opens SEND YOUR AI PILOT? (NO / YES, NO first); YES posts the entry (`/v1/arena`) and the footer
   says SENT / UPDATED or the relay's reason (a refused name: rename in the garage and submit again). The
   names come from the garage so a refused name can be fixed with RENAME; the AI build takes them too. The
@@ -377,7 +393,7 @@ same fights give the same pilot, bad numbers still give a valid one.
   on the main page, `lb` elsewhere). Rows from the main page's PILOT REPORT: AI BUILD 1 down, SPAR 3, DATA 1
   up.
 - `ACR_AIPILOT_TEST=1` lets a fight ended by `ACR_ROGUE_AUTOWIN` / `ACR_AUTOEND_MS` count with that result;
-  `ACR_AIPILOT_MIN_MS=<ms>` lowers the 15 s rule. Example: SUB ARENA from the hub (`left`, 4 downs, `ok, ...`; hub order since 2026-12-04)
+  `ACR_AIPILOT_MIN_MS=<ms>` changes the 5 s rule (the engaged test still applies). Example: SUB ARENA from the hub (`left`, 4 downs, `ok, ...`; hub order since 2026-12-04)
   with `ACR_AUTOEND_MS=40000 ACR_HOLD="1,1,1,0,1"` at 640x360 records one fight.
 
 ## Way back

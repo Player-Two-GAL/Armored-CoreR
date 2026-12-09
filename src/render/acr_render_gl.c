@@ -28,6 +28,7 @@ typedef unsigned int GLbitfield;
 #define GL_FOG 0x0B60
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_CULL_FACE 0x0B44
+#define GL_LESS 0x0201
 #define GL_LEQUAL 0x0203
 #define GL_SRC_ALPHA 0x0302
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
@@ -105,6 +106,8 @@ typedef unsigned int GLbitfield;
     X(void, TexParameteri, (GLenum, GLenum, GLint)) \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
     X(void, CopyTexImage2D, (GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint)) \
+    X(void, CopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei)) \
+    X(void, GetIntegerv, (GLenum, GLint *)) \
     X(void, ShadeModel, (GLenum)) \
     X(void, TexEnvi, (GLenum, GLenum, GLint)) \
     X(void, TexEnvf, (GLenum, GLenum, GLfloat)) \
@@ -115,9 +118,16 @@ typedef unsigned int GLbitfield;
 GL_FUNCS(DECLARE)
 #undef DECLARE
 
+/* 3D RESOLUTION (acr_render_scale.inc, included further down) */
+static void scale_load(acr_getproc getproc);
+static void scale_resolve(void);
+static void scale_set_clear(uint8_t r, uint8_t g, uint8_t b);
+
 static int g_w, g_h;                 /* drawable size in pixels */
 static uint32_t g_font;
 static float g_hud_w;
+/* The HUD's fade (acr_hud_fade): every alpha scaled by it while below 1. */
+static float g_hud_fade = 1.0f;
 
 int acr_render_init(acr_getproc getproc) {
     int ok = 1;
@@ -126,6 +136,7 @@ int acr_render_init(acr_getproc getproc) {
     GL_FUNCS(LOAD)
 #undef LOAD
     if (!ok) return 0;
+    scale_load(getproc);   /* optional: 3D RESOLUTION (acr_render_scale.inc) */
     /* font atlas: 16 x 6 glyphs of 8x8, white with alpha */
     static uint8_t px[128 * 48 * 4];
     memset(px, 0, sizeof px);
@@ -154,6 +165,9 @@ void acr_render_pane(int on, int x, int y, int w, int h, int window_h) {
 }
 
 void acr_render_begin(int pixel_w, int pixel_h, uint8_t r, uint8_t g, uint8_t b) {
+    g_hud_fade = 1.0f;
+    scale_resolve();
+    scale_set_clear(r, g, b);
     g_w = pixel_w;
     g_h = pixel_h;
     glDisable(GL_SCISSOR_TEST);
@@ -177,9 +191,22 @@ static void set_rect(int x, int y, int w, int h) {
 
 static int g_fog_on;   /* the current 3D view has fog */
 
+static void scale_view3d_state(const float proj[16], const float view[16], const acr_fog *fog);
+
 void acr_render_view3d(int x, int y, int w, int h, const float proj[16], const float view[16], const acr_fog *fog) {
+    g_hud_fade = 1.0f;
+    scale_resolve();
     set_rect(x, y, w, h);
+    glDepthMask(1);
     glClear(GL_DEPTH_BUFFER_BIT);
+    scale_view3d_state(proj, view, fog);
+}
+
+static float g_view_proj[16], g_view_mv[16];   /* the 3D view's matrices (HEAT HAZE projects with them) */
+
+static void scale_view3d_state(const float proj[16], const float view[16], const acr_fog *fog) {
+    memcpy(g_view_proj, proj, sizeof g_view_proj);
+    memcpy(g_view_mv, view, sizeof g_view_mv);
     glMatrixMode(GL_PROJECTION);
     glLoadMatrixf(proj);
     glMatrixMode(GL_MODELVIEW);
@@ -204,7 +231,7 @@ void acr_render_view3d(int x, int y, int w, int h, const float proj[16], const f
     }
 }
 
-static void draw(GLenum mode, const acr_vtx *v, int count, uint32_t texture) {
+static void draw_raw(GLenum mode, const acr_vtx *v, int count, uint32_t texture) {
     if (count <= 0) return;
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_COLOR_ARRAY);
@@ -221,6 +248,62 @@ static void draw(GLenum mode, const acr_vtx *v, int count, uint32_t texture) {
     }
     glDrawArrays(mode, 0, count);
 }
+
+/* Every draw: while the HUD fades (acr_hud_fade below 1) a copy with the
+ * alphas scaled, a piece at a time (pieces of 1536 keep lines and
+ * triangles whole). */
+static void draw(GLenum mode, const acr_vtx *v, int count, uint32_t texture) {
+    if (g_hud_fade >= 1.0f) { draw_raw(mode, v, count, texture); return; }
+    static acr_vtx buf[6 * 256];
+    const float f = g_hud_fade > 0.0f ? g_hud_fade : 0.0f;
+    for (int at = 0; at < count; at += 6 * 256) {
+        const int n = count - at < 6 * 256 ? count - at : 6 * 256;
+        for (int i = 0; i < n; ++i) { buf[i] = v[at + i]; buf[i].a = (uint8_t)((float)v[at + i].a * f + 0.5f); }
+        draw_raw(mode, buf, n, texture);
+    }
+}
+
+/* The stretch of the 3D RESOLUTION picture (acr_render_scale.inc). */
+static void scale_blit_state(void) {
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_FOG);
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+}
+
+#include "acr_render_scale.inc"
+
+/* HEAT HAZE (acr_render_haze.inc): the grid comes in normalised device
+ * coordinates, so both matrices are identity while it draws. */
+static void haze_matrices(float proj[16], float mv[16]) {
+    memcpy(proj, g_view_proj, sizeof g_view_proj);
+    memcpy(mv, g_view_mv, sizeof g_view_mv);
+}
+static void haze_state_begin(void) {
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    if (g_fog_on) glDisable(GL_FOG);
+    glDepthMask(0);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+static void haze_state_end(void) {
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    if (g_fog_on) glEnable(GL_FOG);
+    glDepthMask(1);
+}
+
+#include "acr_render_haze.inc"
 
 void acr_render_tris(const acr_vtx *v, int count, uint32_t texture) { draw(GL_TRIANGLES, v, count, texture); }
 void acr_render_lines(const acr_vtx *v, int count) { draw(GL_LINES, v, count, 0); }
@@ -246,8 +329,21 @@ void acr_render_mesh(const acr_vtx *v, int count, uint32_t texture, int flags) {
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-1.0f, -4.0f);
     }
+    /* SHADOW: a flattened model; each pixel darkened once (depth LESS: the
+     * second face over a pixel, at the same depth, is turned away), pulled
+     * toward the eye by a few depth steps, as a decal, so it shows over the
+     * floor it lies on even with a 16-bit depth buffer. */
+    if (flags & ACR_MESH_SHADOW) {
+        glDepthFunc(GL_LESS);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-2.0f, -16.0f);
+    }
     draw(GL_TRIANGLES, v, count, texture);
     if (flags & ACR_MESH_OVERLAY) glDisable(GL_POLYGON_OFFSET_FILL);
+    if (flags & ACR_MESH_SHADOW) {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthFunc(GL_LEQUAL);
+    }
     if (flags & ACR_MESH_ADD) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         if (fogged) glEnable(GL_FOG);
@@ -277,6 +373,8 @@ void acr_render_sky(const acr_vtx *v, int count, uint32_t texture, const float e
 }
 
 float acr_render_hud(int x, int y, int w, int h) {
+    g_hud_fade = 1.0f;
+    scale_resolve();
     set_rect(x, y, w, h);
     g_hud_w = h > 0 ? 480.0f * (float)w / (float)h : 640.0f;
     glMatrixMode(GL_PROJECTION);
@@ -290,6 +388,8 @@ float acr_render_hud(int x, int y, int w, int h) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     return g_hud_w;
 }
+
+void acr_hud_fade(float f) { g_hud_fade = f; }
 
 static acr_vtx hv(float x, float y, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float u, float v) {
     acr_vtx o = { x, y, 0, r, g, b, a, u, v };
@@ -362,8 +462,10 @@ void acr_hud_text_size(float x, float y, const char *text, float size, uint8_t r
     for (const unsigned char *c = (const unsigned char *)text; *c && n < 6 * 256; ++c, x += size) {
         if (*c <= 32 || *c > 126) continue;
         const int gi = *c - 33;
-        const float u0 = (gi % 16) * 8 / 128.0f, v0 = (gi / 16) * 8 / 48.0f;
-        const float u1 = u0 + 8 / 128.0f, v1 = v0 + 8 / 48.0f;
+        /* (scaled up, a hair inside the glyph's cell: the edge texel can
+         * otherwise round into the next glyph and draw its first column) */
+        const float u0 = ((gi % 16) * 8 + 0.02f) / 128.0f, v0 = ((gi / 16) * 8 + 0.02f) / 48.0f;
+        const float u1 = u0 + 7.96f / 128.0f, v1 = v0 + 7.96f / 48.0f;
         q[n++] = hv(x, y, r, g, b, a, u0, v0);
         q[n++] = hv(x + size, y, r, g, b, a, u1, v0);
         q[n++] = hv(x + size, y + size, r, g, b, a, u1, v1);
@@ -418,15 +520,17 @@ uint32_t acr_render_texture(const uint8_t *rgba, int w, int h, int nearest) {
     /* nearest 2: crisp up close, mipmapped further off (no shimmer on
      * floors far away); a few levels only, so a texture page's neighbouring
      * pictures barely bleed into each other. */
-    if (nearest == 2) {
+    /* nearest 3: one picture repeating across its faces (GL_REPEAT), with
+     * every mipmap level (nothing beside it to bleed in): the far ground. */
+    if (nearest >= 2) {
         glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, 1);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 3);
+        if (nearest == 2) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 3);
     }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    nearest == 2 ? GL_NEAREST_MIPMAP_LINEAR : nearest ? GL_NEAREST : GL_LINEAR);
+                    nearest >= 2 ? GL_NEAREST_MIPMAP_LINEAR : nearest ? GL_NEAREST : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, nearest ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, nearest == 3 ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, nearest == 3 ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     return t;
 }
@@ -434,6 +538,7 @@ uint32_t acr_render_texture(const uint8_t *rgba, int w, int h, int nearest) {
 void acr_render_size(int pixel_w, int pixel_h) { g_w = pixel_w; g_h = pixel_h; }
 
 void acr_render_pane_save(int slot) {
+    scale_resolve();
     if (!g_pane_on || slot < 0 || slot > 1) return;
     if (!g_pane_tex[slot]) glGenTextures(1, &g_pane_tex[slot]);
     glBindTexture(GL_TEXTURE_2D, g_pane_tex[slot]);
@@ -456,6 +561,7 @@ void acr_render_pane_show(int slot, int x, int y, int w, int h) {
 }
 
 void acr_render_read(int w, int h, uint8_t *rgba) {
+    scale_resolve();
     glDisable(GL_SCISSOR_TEST);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 }

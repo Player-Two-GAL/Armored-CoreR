@@ -35,6 +35,31 @@ int main(void) {
     EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=lots", &r));
     EXPECT(!acr_gen1_rank_parse_line(NULL, &r));
 
+    /* Worker records must never silently truncate codes or numbers. Keep
+     * backwards-compatible optional AP/draw fields and trailing metadata. */
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0", NULL));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=1234567890123456 b=Y wins=1:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a= b=Y wins=1:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X! b=Y wins=1:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0junk", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=4294967297:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=256:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=+1:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 draws=256", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 draws=0x", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 ap=65536:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 ap=0:1x", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 wins=0:1", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X a=Z b=Y wins=1:0", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 draws=0 draws=1", &r));
+    EXPECT(!acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 ap=0:0 ap=1:1", &r));
+    EXPECT(acr_gen1_rank_parse_line("RANK b=Y wins=255:0 a=123456789012345 draws=255 ap=65535:0 rounds=5 steps=7\r\n", &r));
+    EXPECT(r.wins_a == 255 && r.draws == 255 && r.ap_a == 65535);
+    EXPECT(acr_gen1_rank_parse_line("RANK a=X b=Y wins=1:0 future=metadata", &r));
+    EXPECT(r.draws == 0 && r.ap_a == 0 && r.ap_b == 0);
+
+
     /* The round robin of the 7 builds in the Community Arena on 2026-12-03,
      * as the game fought them (Green Silo, best of 3, rules 32). */
     static const char codes[7][ACR_GEN1_RANK_CODE] = {
@@ -109,7 +134,8 @@ int main(void) {
     const int need = acr_gen1_rank_missing(&g_c2, (const char (*)[ACR_GEN1_RANK_CODE])many, ACR_GEN1_RANK_BUILDS,
                                            all, ACR_GEN1_RANK_RESULTS + 1);
     EXPECT(need == ACR_GEN1_RANK_RESULTS);
-    for (int i = 0; i < need; ++i) {
+    /* Reverse insertion exercises middle/front insertion and canonical order. */
+    for (int i = need - 1; i >= 0; --i) {
         acr_gen1_rank_result x;
         memset(&x, 0, sizeof x);
         memcpy(x.a, all[i][0], sizeof x.a);
@@ -117,6 +143,14 @@ int main(void) {
         x.wins_a = 2;   /* the lower code always wins: C000 tops, C099 last */
         EXPECT(acr_gen1_rank_add(&g_c2, &x));
     }
+    EXPECT(g_c2.count == need);
+    for (int i = 0; i < need; ++i) {
+        EXPECT(!strcmp(g_c2.r[i].a, all[i][0]) && !strcmp(g_c2.r[i].b, all[i][1]));
+        const acr_gen1_rank_result *x = acr_gen1_rank_find(&g_c2, all[i][1], all[i][0]);
+        EXPECT(x && x->wins_a == 2 && x->wins_b == 0);
+    }
+    EXPECT(!acr_gen1_rank_find(&g_c2, "C000-TEST", "ZZZ-MISSING"));
+    EXPECT(!acr_gen1_rank_find(&g_c2, "C000-TEST", "C000-TEST"));
     EXPECT(acr_gen1_rank_missing(&g_c2, (const char (*)[ACR_GEN1_RANK_CODE])many, ACR_GEN1_RANK_BUILDS, all, 10) == 0);
     static acr_gen1_rank_row big[ACR_GEN1_RANK_BUILDS];
     acr_gen1_rank_table(&g_c2, (const char (*)[ACR_GEN1_RANK_CODE])many, ACR_GEN1_RANK_BUILDS, big);
@@ -176,6 +210,21 @@ int main(void) {
         EXPECT(acr_gen1_rank_cache_read(&c0, text, &k1) == 1);
     }
 
+    /* Sorted insertion must survive the new stage-selection cache key. */
+    {
+        const acr_gen1_rank_key key = { 38, 27, 5, 1 };
+        static acr_gen1_rank_cache x, y;
+        acr_gen1_rank_cache_read(&x, NULL, &key);
+        add_line(&x, "RANK a=ZZ b=BB wins=3:1");
+        add_line(&x, "RANK a=AA b=ZZ wins=3:0");
+        add_line(&x, "RANK a=BB b=AA wins=2:3");
+        char text[1024];
+        acr_gen1_rank_cache_write(&x, text, sizeof text);
+        EXPECT(acr_gen1_rank_cache_read(&y, text, &key) == 3);
+        EXPECT(!strcmp(y.r[0].a, "AA") && !strcmp(y.r[0].b, "BB"));
+        acr_gen1_rank_forget(&y, "zz");
+        EXPECT(y.count == 1 && acr_gen1_rank_find(&y, "BB", "AA") != NULL);
+    }
     if (failures) printf("%d failure(s)\n", failures);
     else printf("rank: all ok\n");
     return failures ? 1 : 0;

@@ -48,7 +48,8 @@ typedef struct acr_gen1_rank_cache {
  * into `out`, put in a-before-b order. 1 = read. */
 int acr_gen1_rank_parse_line(const char *line, acr_gen1_rank_result *out);
 
-/* Adds a fight (replacing the same pair's). 0: the file is full. */
+/* Adds a fight (replacing the same pair's). 0: the file is full.
+ * Maintains canonical pair order; pointers from find are invalidated by mutation. */
 int acr_gen1_rank_add(acr_gen1_rank_cache *c, const acr_gen1_rank_result *r);
 
 /* The result of x against y (either order), or NULL. */

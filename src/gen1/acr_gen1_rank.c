@@ -28,30 +28,71 @@ static void order(acr_gen1_rank_result *r) {
     const uint16_t p = r->ap_a; r->ap_a = r->ap_b; r->ap_b = p;
 }
 
-/* "name=" in `line`: the text after it, or NULL. */
-static const char *field(const char *line, const char *name) {
+/* Known fields may appear in any order; unknown trailing metadata is
+ * tolerated. Reject duplicate known fields rather than choosing one. */
+static int field(const char *line, const char *name, const char **value) {
     const size_t n = strlen(name);
-    for (const char *p = line; (p = strstr(p, name)) != NULL; p += n)
-        if ((p == line || p[-1] == ' ') && p[n] == '=') return p + n + 1;
-    return NULL;
+    *value = NULL;
+    for (const char *p = line; (p = strstr(p, name)) != NULL; p += n) {
+        if ((p == line || isspace((unsigned char)p[-1])) && p[n] == '=') {
+            if (*value) return 0;
+            *value = p + n + 1;
+        }
+    }
+    return 1;
+}
+
+static int token_end(char c) {
+    return !c || isspace((unsigned char)c);
+}
+
+/* Unlike width-limited scanf, never truncate an overlong code. */
+static int read_code(const char *p, char out[ACR_GEN1_RANK_CODE]) {
+    size_t n = 0;
+    while (!token_end(*p)) {
+        const unsigned char c = (unsigned char)*p++;
+        if (n + 1 >= ACR_GEN1_RANK_CODE ||
+            !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-')) return 0;
+        out[n++] = (char)toupper(c);
+    }
+    out[n] = 0;
+    return n != 0;
+}
+
+/* Bound before multiplying; reject signs and suffixes. */
+static int read_uint(const char **p, unsigned max, unsigned *out) {
+    const char *s = *p;
+    unsigned v = 0;
+    if (*s < '0' || *s > '9') return 0;
+    do {
+        const unsigned d = (unsigned)(*s++ - '0');
+        if (v > max / 10 || (v == max / 10 && d > max % 10)) return 0;
+        v = v * 10 + d;
+    } while (*s >= '0' && *s <= '9');
+    *p = s;
+    *out = v;
+    return 1;
+}
+
+static int read_pair(const char *p, unsigned max, unsigned *a, unsigned *b) {
+    return read_uint(&p, max, a) && *p++ == ':' &&
+           read_uint(&p, max, b) && token_end(*p);
 }
 
 int acr_gen1_rank_parse_line(const char *line, acr_gen1_rank_result *out) {
-    if (!line || strncmp(line, "RANK ", 5)) return 0;
-    const char *a = field(line, "a"), *b = field(line, "b"), *w = field(line, "wins");
-    const char *d = field(line, "draws"), *ap = field(line, "ap");
-    if (!a || !b || !w) return 0;
+    if (!line || !out || strncmp(line, "RANK ", 5)) return 0;
+    const char *a, *b, *w, *d, *ap;
+    if (!field(line, "a", &a) || !field(line, "b", &b) ||
+        !field(line, "wins", &w) || !field(line, "draws", &d) ||
+        !field(line, "ap", &ap) || !a || !b || !w) return 0;
     acr_gen1_rank_result r;
     memset(&r, 0, sizeof r);
-    char ca[ACR_GEN1_RANK_CODE], cb[ACR_GEN1_RANK_CODE];
-    if (sscanf(a, "%15s", ca) != 1 || sscanf(b, "%15s", cb) != 1) return 0;
-    code_copy(r.a, ca);
-    code_copy(r.b, cb);
-    int wa, wb, dr = 0, pa = 0, pb = 0;
-    if (sscanf(w, "%d:%d", &wa, &wb) != 2 || wa < 0 || wb < 0 || wa > 255 || wb > 255) return 0;
-    if (d && (sscanf(d, "%d", &dr) != 1 || dr < 0 || dr > 255)) return 0;
-    if (ap && (sscanf(ap, "%d:%d", &pa, &pb) != 2 || pa < 0 || pb < 0 || pa > 65535 || pb > 65535)) return 0;
-    if (!code_cmp(r.a, r.b)) return 0;
+    unsigned wa, wb, dr = 0, pa = 0, pb = 0;
+    if (!read_code(a, r.a) || !read_code(b, r.b) || !code_cmp(r.a, r.b) ||
+        !read_pair(w, 255, &wa, &wb)) return 0;
+    if (d && (!read_uint(&d, 255, &dr) || !token_end(*d))) return 0;
+    if (ap && !read_pair(ap, 65535, &pa, &pb)) return 0;
     r.wins_a = (uint8_t)wa; r.wins_b = (uint8_t)wb; r.draws = (uint8_t)dr;
     r.ap_a = (uint16_t)pa; r.ap_b = (uint16_t)pb;
     order(&r);
@@ -59,25 +100,39 @@ int acr_gen1_rank_parse_line(const char *line, acr_gen1_rank_result *out) {
     return 1;
 }
 
-static int find_index(const acr_gen1_rank_cache *c, const char *x, const char *y) {
-    const char *lo = code_cmp(x, y) <= 0 ? x : y, *hi = lo == x ? y : x;
-    for (int i = 0; i < c->count; ++i)
-        if (!code_cmp(c->r[i].a, lo) && !code_cmp(c->r[i].b, hi)) return i;
-    return -1;
+/* The cache is maintained in canonical pair order by rank_add; pruning and
+ * forgetting only remove entries, so they preserve this invariant. */
+static int pair_cmp(const acr_gen1_rank_result *r, const char *lo, const char *hi) {
+    const int a = code_cmp(r->a, lo);
+    return a ? a : code_cmp(r->b, hi);
+}
+
+static int lower_bound(const acr_gen1_rank_cache *c, const char *lo, const char *hi) {
+    int first = 0, end = c->count;
+    while (first < end) {
+        const int mid = first + (end - first) / 2;
+        if (pair_cmp(&c->r[mid], lo, hi) < 0) first = mid + 1;
+        else end = mid;
+    }
+    return first;
 }
 
 const acr_gen1_rank_result *acr_gen1_rank_find(const acr_gen1_rank_cache *c, const char *x, const char *y) {
-    const int i = find_index(c, x, y);
-    return i < 0 ? NULL : &c->r[i];
+    const char *lo = code_cmp(x, y) <= 0 ? x : y, *hi = lo == x ? y : x;
+    const int i = lower_bound(c, lo, hi);
+    return i < c->count && !pair_cmp(&c->r[i], lo, hi) ? &c->r[i] : NULL;
 }
 
 int acr_gen1_rank_add(acr_gen1_rank_cache *c, const acr_gen1_rank_result *in) {
     acr_gen1_rank_result r = *in;
     order(&r);
-    const int i = find_index(c, r.a, r.b);
-    if (i >= 0) { c->r[i] = r; return 1; }
+    const int i = lower_bound(c, r.a, r.b);
+    if (i < c->count && !pair_cmp(&c->r[i], r.a, r.b)) { c->r[i] = r; return 1; }
     if (c->count >= ACR_GEN1_RANK_RESULTS) return 0;
-    c->r[c->count++] = r;
+    if (i < c->count)
+        memmove(&c->r[i + 1], &c->r[i], (size_t)(c->count - i) * sizeof c->r[0]);
+    c->r[i] = r;
+    ++c->count;
     return 1;
 }
 
@@ -191,7 +246,7 @@ int acr_gen1_rank_missing(const acr_gen1_rank_cache *c, const char (*codes)[ACR_
     int out = 0;
     for (int i = 0; i < n; ++i)
         for (int j = i + 1; j < n; ++j) {
-            if (!code_cmp(codes[i], codes[j]) || find_index(c, codes[i], codes[j]) >= 0) continue;
+            if (!code_cmp(codes[i], codes[j]) || acr_gen1_rank_find(c, codes[i], codes[j]) != NULL) continue;
             if (out >= max) return out;
             const int lo = code_cmp(codes[i], codes[j]) < 0 ? i : j, hi = lo == i ? j : i;
             code_copy(pairs[out][0], codes[lo]);

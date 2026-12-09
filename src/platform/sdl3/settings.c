@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "settings_value.h"
 #include "pref_path.h"
 #include "battle_hud.h"
 #include "hud_look.h"
@@ -76,57 +77,42 @@ static void file_path(char *out, size_t size) {
     SDL_free(pref);
 }
 
-static int file_value(const char *t, const char *key, int fallback, int lo, int hi) {
-    const size_t n = SDL_strlen(key);
-    for (const char *p = t; p && *p; ) {
-        if (!SDL_strncmp(p, key, n) && (p[n] == ' ' || p[n] == '=')) {
-            const char *v = p + n;
-            while (*v == ' ' || *v == '=') ++v;
-            const int x = SDL_atoi(v);
-            return x >= lo && x <= hi ? x : fallback;
-        }
-        p = SDL_strchr(p, '\n');
-        if (p) ++p;
-    }
-    return fallback;
-}
-
 void settings_load(void) {
     char path[1200];
     file_path(path, sizeof path);
     char *t = SDL_LoadFile(path, NULL);
     if (!t) return;
     game_settings *s = &g_settings;
-    s->fullscreen = file_value(t, "fullscreen", s->fullscreen, 0, 1);
-    s->window = file_value(t, "window_size", s->window, 0, SETTINGS_WINDOW_SIZES - 1);
-    s->hud_wide = file_value(t, "hud_wide", s->hud_wide, 0, 1);
-    s->smooth_anim = file_value(t, "smooth_animation", s->smooth_anim, 0, 1);
-    s->fx_volume = file_value(t, "fight_volume", s->fx_volume, 0, 10);
-    s->menu_volume = file_value(t, "menu_volume", s->menu_volume, 0, 10);
-    s->music_volume = file_value(t, "music_volume", s->music_volume, 0, 10);
+    s->fullscreen = settings_value(t, "fullscreen", s->fullscreen, 0, 1);
+    s->window = settings_value(t, "window_size", s->window, 0, SETTINGS_WINDOW_SIZES - 1);
+    s->hud_wide = settings_value(t, "hud_wide", s->hud_wide, 0, 1);
+    s->smooth_anim = settings_value(t, "smooth_animation", s->smooth_anim, 0, 1);
+    s->fx_volume = settings_value(t, "fight_volume", s->fx_volume, 0, 10);
+    s->menu_volume = settings_value(t, "menu_volume", s->menu_volume, 0, 10);
+    s->music_volume = settings_value(t, "music_volume", s->music_volume, 0, 10);
     /* ai_utility / ai_style are no longer read (2026-12-03, user: the player
      * doesn't need to set the AI): computer pilots always fly the original
      * brain in each opponent's own disc style. A settings.toml that still has
      * those lines is ignored there, so an old ai_utility = 1 can't stick. */
-    s->gen2_test = file_value(t, "gen2_test_opponent", s->gen2_test, 0, 2);
-    s->gen2_opponent = file_value(t, "gen2_opponent", s->gen2_opponent, 0, 71);   /* ACR_GEN2_ROSTER_MAX - 1 */
+    s->gen2_test = settings_value(t, "gen2_test_opponent", s->gen2_test, 0, 2);
+    s->gen2_opponent = settings_value(t, "gen2_opponent", s->gen2_opponent, 0, 71);   /* ACR_GEN2_ROSTER_MAX - 1 */
     /* "maps_as_on_disc", not the older "map_side": until 2026-11-30 every visit to
      * SETTINGS wrote map_side = 0 (the short list above), so that line says
      * nothing about what the player chose and is no longer read. */
-    s->world_mirror = file_value(t, "maps_as_on_disc", s->world_mirror, 0, 1);
-    s->hud_color = file_value(t, "hud_color", s->hud_color, 0, HUD_LOOK_COLORS - 1);
-    s->lock_sight = file_value(t, "lock_sight", s->lock_sight, 0, HUD_LOOK_SIGHTS - 1);
-    s->autosave = file_value(t, "auto_save", s->autosave, 0, 1);
-    s->render_scale = file_value(t, "render_scale", s->render_scale, 0, SETTINGS_RENDER_SCALES - 1);
-    s->antialias = file_value(t, "anti_aliasing", s->antialias, 0, 1);
-    s->frame_cap = file_value(t, "frame_rate", s->frame_cap, 0, SETTINGS_FRAME_CAPS - 1);
+    s->world_mirror = settings_value(t, "maps_as_on_disc", s->world_mirror, 0, 1);
+    s->hud_color = settings_value(t, "hud_color", s->hud_color, 0, HUD_LOOK_COLORS - 1);
+    s->lock_sight = settings_value(t, "lock_sight", s->lock_sight, 0, HUD_LOOK_SIGHTS - 1);
+    s->autosave = settings_value(t, "auto_save", s->autosave, 0, 1);
+    s->render_scale = settings_value(t, "render_scale", s->render_scale, 0, SETTINGS_RENDER_SCALES - 1);
+    s->antialias = settings_value(t, "anti_aliasing", s->antialias, 0, 1);
+    s->frame_cap = settings_value(t, "frame_rate", s->frame_cap, 0, SETTINGS_FRAME_CAPS - 1);
     /* VISUALS (2026-12-08). The older one-a-look lines (ac_lighting, glow,
      * shadows, ... heat_haze) are no longer read: every visit to SETTINGS
      * wrote them all as 0 while 0 was the standard, so they say nothing about
      * what the player chose, and reading them would keep almost every older
      * copy on the original look. Such a file loads as UPGRADED. */
-    s->visuals = file_value(t, "visuals", s->visuals, 0, 1);
-    s->fight_intro = file_value(t, "fight_intro", s->fight_intro, 0, 1);
+    s->visuals = settings_value(t, "visuals", s->visuals, 0, 1);
+    s->fight_intro = settings_value(t, "fight_intro", s->fight_intro, 0, 1);
 #if !ACR_GEN2
     s->gen2_test = 0;   /* release gate: Gen 2 test AC hidden */
     s->gen2_opponent = 0;
@@ -231,7 +217,7 @@ static void change(settings_ui *ui, int dir) {
         *v = SDL_clamp(*v + dir, 0, 10);
     }
     ui->apply = 1;
-    settings_save();
+    if (!settings_save()) say(ui, "CHANGES APPLIED, COULD NOT SAVE SETTINGS.");
 }
 
 int settings_input(settings_ui *ui, garage_action a) {
@@ -266,8 +252,8 @@ int settings_input(settings_ui *ui, garage_action a) {
             g_settings.fx_volume = d.fx_volume; g_settings.menu_volume = d.menu_volume; g_settings.music_volume = d.music_volume;
         }
         ui->apply = 1;
-        settings_save();
-        say(ui, "BACK TO THE STANDARD SETTINGS.");
+        if (settings_save()) say(ui, "BACK TO THE STANDARD SETTINGS.");
+        else say(ui, "DEFAULTS APPLIED, COULD NOT SAVE SETTINGS.");
         return 0;
     }
     settings_save();

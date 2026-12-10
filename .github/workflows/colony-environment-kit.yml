@@ -1,0 +1,45 @@
+name: Original environment kit
+on:
+  pull_request:
+    paths:
+      - 'tools/maps/colony_environment_kit.py'
+      - '.github/workflows/colony-environment-kit.yml'
+  push:
+    branches: ['gpt6/original-environment-kit-20261209']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate and compare deterministic original assets
+        run: |
+          python3 tools/maps/colony_environment_kit.py "$RUNNER_TEMP/kit"
+          python3 tools/maps/colony_environment_kit.py "$RUNNER_TEMP/repeat"
+          diff -r "$RUNNER_TEMP/kit" "$RUNNER_TEMP/repeat"
+      - name: Convert three environments with upstream map pipeline
+        run: |
+          set -e
+          id=200
+          for map in "$RUNNER_TEMP"/kit/*.zip; do
+            python3 tools/maps/tinkercad_stage.py "$map" --import-dir "$RUNNER_TEMP/import" --id "$id" --name "$(basename "$map" .zip)" --up z | tee "$RUNNER_TEMP/convert-$id.log"
+            test -s "$RUNNER_TEMP/import/stages/$id/preview.png"
+            if grep -q 'warning:' "$RUNNER_TEMP/convert-$id.log"; then exit 1; fi
+            id=$((id+1))
+          done
+      - name: Compile actual engine asset and collision parser
+        run: |
+          cmake -S . -B build -DACR_BUILD_GAME=OFF
+          cmake --build build --target test_custom_stage -j2
+          for stage in "$RUNNER_TEMP"/import/stages/*; do
+            ACR_CUSTOM_STAGE="$stage" ./build/test_custom_stage
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-environment-kit
+          path: |
+            ${{ runner.temp }}/kit/
+            ${{ runner.temp }}/import/stages/
+          if-no-files-found: error

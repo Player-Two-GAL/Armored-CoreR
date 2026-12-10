@@ -1,0 +1,24 @@
+name: Fork rank regression
+on:
+  pull_request:
+    paths:
+      - 'src/gen1/acr_gen1_rank.*'
+      - 'tests/test_gen1_rank.c'
+      - 'tools/measure/rank_cache_bench.c'
+      - '.github/workflows/fork-rank-regression.yml'
+  push:
+    branches: ['gpt6/raven-forge-rank-reliability-20261205']
+permissions:
+  contents: read
+jobs:
+  rank:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/gen1 src/gen1/acr_gen1_rank.c tests/test_gen1_rank.c -o /tmp/rank-test
+          /tmp/rank-test
+          cc -std=c11 -O1 -g -fsanitize=undefined -fno-sanitize-recover=all -Isrc/gen1 src/gen1/acr_gen1_rank.c tests/test_gen1_rank.c -o /tmp/rank-ubsan
+          /tmp/rank-ubsan
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/gen1 src/gen1/acr_gen1_rank.c tools/measure/rank_cache_bench.c -o /tmp/rank-bench
+          /tmp/rank-bench

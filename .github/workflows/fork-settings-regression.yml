@@ -1,0 +1,21 @@
+name: Fork settings regression
+on:
+  pull_request:
+    paths:
+      - 'src/platform/sdl3/settings*'
+      - 'tests/test_settings_value.c'
+      - '.github/workflows/fork-settings-regression.yml'
+  push:
+    branches: ['gpt6/raven-forge-settings-reliability-20261205']
+permissions:
+  contents: read
+jobs:
+  settings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror tests/test_settings_value.c -o /tmp/settings-test
+          /tmp/settings-test
+          cc -std=c11 -O1 -g -fsanitize=undefined -fno-sanitize-recover=all tests/test_settings_value.c -o /tmp/settings-ubsan
+          /tmp/settings-ubsan
